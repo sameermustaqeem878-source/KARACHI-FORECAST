@@ -18,7 +18,9 @@ def run():
         return None
     store.upsert("raw_observations", new)
 
-    raw = store.read_table("raw_observations").tail(WINDOW_HOURS)
+    stored = store.read_table("raw_observations")
+    # Hopsworks may still be materialising the row we just wrote, so always include `new` ourselves
+    raw = (new if stored is None else new.combine_first(stored)).sort_index().tail(WINDOW_HOURS)
     feats = build_feature_table(raw)
     store.upsert("weather_features", feats.tail(UPDATE_ROWS))
 

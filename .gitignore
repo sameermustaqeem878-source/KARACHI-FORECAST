@@ -5,3 +5,4 @@ data_store/
 models/
 *.pkl
 *.pt
+*.joblib

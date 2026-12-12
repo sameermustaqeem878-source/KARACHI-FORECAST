@@ -1,0 +1,6 @@
+# training (daily + drift GitHub Actions): pipeline requirements + SARIMAX + SHAP
+-r requirements.txt
+statsmodels
+shap
+lime
+matplotlib

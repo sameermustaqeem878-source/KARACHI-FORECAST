@@ -1,14 +1,10 @@
+# pipeline + agents (used by the hourly GitHub Action)
 pandas
 numpy
 scikit-learn
-statsmodels
-# torch
-shap
-lime
-hopsworks
+joblib
+requests
+python-dotenv
 langgraph
 groq
-requests
-streamlit
-plotly
-python-dotenv
+hopsworks[python]

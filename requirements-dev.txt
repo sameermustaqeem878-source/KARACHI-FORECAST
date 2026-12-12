@@ -1,0 +1,5 @@
+# everything for local work (training, torch LSTM, dashboard)
+-r requirements-train.txt
+torch
+streamlit
+plotly
