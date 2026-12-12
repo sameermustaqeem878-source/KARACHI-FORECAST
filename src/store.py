@@ -92,6 +92,19 @@ def read_table(name):
     return pd.read_csv(path, index_col="time", parse_dates=["time"]).sort_index()
 
 
+def _hopsworks_types(df):
+    """Hopsworks fixes column types at creation (int -> bigint, float -> double); pandas on another
+    machine can produce int32/float32 (e.g. DatetimeIndex.hour), which Hopsworks then rejects."""
+    for c in df.columns:
+        if pd.api.types.is_bool_dtype(df[c]):
+            continue
+        if pd.api.types.is_integer_dtype(df[c]):
+            df[c] = df[c].astype("int64")
+        elif pd.api.types.is_float_dtype(df[c]):
+            df[c] = df[c].astype("float64")
+    return df
+
+
 def upsert(name, df):
     """Insert rows; rows with an existing `time` are updated (new non-null values win)."""
     if df is None or df.empty:
@@ -99,7 +112,7 @@ def upsert(name, df):
     df = df.copy()
     df.index.name = "time"
     if BACKEND == "hopsworks":
-        _fg(name).insert(df.reset_index())      # Hopsworks upserts on the primary key
+        _fg(name).insert(_hopsworks_types(df.reset_index()))   # Hopsworks upserts on the primary key
         return
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     old = read_table(name)
