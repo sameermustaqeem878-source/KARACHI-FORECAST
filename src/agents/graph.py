@@ -3,7 +3,7 @@
 State handed between nodes = the shared `state` dict (loaded from the Forecast Ledger at the start of
 every run and appended back at the end, so it survives between runs).
 
-Run:  python -m src.agents.graph
+Run:  python -m src.agents.graph      (or python -m src.run_hourly for pipeline + agents together)
 A node that crashes is logged (agent_activity + failure_log) and the graph carries on with the next node.
 """
 import traceback
@@ -50,11 +50,14 @@ def build_graph():
     return g.compile()
 
 
-def run_agents():
+def run_agents(fresh=None):
+    """fresh: feature rows the feature pipeline just computed (see Ctx.all_df)."""
     run_id = uuid.uuid4().hex[:8]
     log = RunLog(run_id)
     state = load_state()
     ctx = Ctx(log=log, run_id=run_id, now=pd.Timestamp.now("UTC").tz_localize(None).floor("h"), state=state)
+    if fresh is not None:
+        ctx.cache["fresh_feats"] = fresh
     init = {"ctx": ctx, "results": {}}
     try:
         final = build_graph().invoke(init)

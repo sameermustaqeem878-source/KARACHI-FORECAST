@@ -33,6 +33,11 @@ SCHEMAS = {
 }
 LOG_TABLES = set(SCHEMAS)
 
+TEXT_COLUMNS = {"run_id": str, "issued_at": str, "data_until": str, "models": str}
+
+# feature group version per table (bump a version to start a table again with a new schema)
+VERSIONS = {"forecasts": 2}
+
 _project = None
 _fgs = {}
 
@@ -50,7 +55,7 @@ def _fg(name):
     if name not in _fgs:
         pk = ["event_id"] if name in LOG_TABLES else ["time"]
         fs = project().get_feature_store()
-        kw = dict(name=name, version=1, primary_key=pk, event_time="time", description=name)
+        kw = dict(name=name, version=VERSIONS.get(name, 1), primary_key=pk, event_time="time", description=name)
         try:        # HUDI = upsert by primary key, works with the plain Python client
             _fgs[name] = fs.get_or_create_feature_group(time_travel_format="HUDI", **kw)
         except Exception as e:
@@ -80,7 +85,8 @@ def read_table(name):
     if BACKEND == "hopsworks":
         try:
             df = _fg(name).read()
-        except Exception:
+        except Exception as e:
+            print(f"NOTE: table {name} not readable yet ({type(e).__name__})")
             return None
         if df is None or df.empty:
             return None
@@ -89,7 +95,8 @@ def read_table(name):
     path = DATA_DIR / f"{name}.csv"
     if not path.exists():
         return None
-    return pd.read_csv(path, index_col="time", parse_dates=["time"]).sort_index()
+    # ids such as "916687e7" would be read as numbers (scientific notation), so keep text columns as text
+    return pd.read_csv(path, index_col="time", parse_dates=["time"], dtype=TEXT_COLUMNS).sort_index()
 
 
 def _hopsworks_types(df):
@@ -134,7 +141,7 @@ def append_rows(name, rows):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     path = DATA_DIR / f"{name}.csv"
     if path.exists():
-        df = pd.concat([pd.read_csv(path), df], ignore_index=True)
+        df = pd.concat([pd.read_csv(path, dtype=TEXT_COLUMNS), df], ignore_index=True)
     df.to_csv(path, index=False)
 
 
@@ -143,7 +150,8 @@ def read_rows(name):
     if BACKEND == "hopsworks":
         try:
             df = _fg(name).read()
-        except Exception:
+        except Exception as e:
+            print(f"NOTE: table {name} not readable yet ({type(e).__name__})")
             return None
         if df is None or df.empty:
             return None
@@ -152,4 +160,4 @@ def read_rows(name):
     path = DATA_DIR / f"{name}.csv"
     if not path.exists():
         return None
-    return pd.read_csv(path, parse_dates=["time"]).sort_values("time").reset_index(drop=True)
+    return pd.read_csv(path, parse_dates=["time"], dtype=TEXT_COLUMNS).sort_values("time").reset_index(drop=True)

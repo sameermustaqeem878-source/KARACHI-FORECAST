@@ -25,7 +25,12 @@ class Ctx:
         """The weather_features table on a strict hourly grid (loaded once per run)."""
         if "all_df" not in self.cache:
             df = store.read_table("weather_features")
-            self.cache["all_df"] = None if df is None else df.asfreq("h")
+            # Hopsworks writes are asynchronous jobs: rows written seconds ago by the feature pipeline of this
+            # same run are not readable yet, so the pipeline hands them over in memory (cache["fresh_feats"])
+            fresh = self.cache.get("fresh_feats")
+            if fresh is not None and len(fresh):
+                df = fresh if df is None else fresh.combine_first(df)
+            self.cache["all_df"] = None if df is None else df.sort_index().asfreq("h")
         return self.cache["all_df"]
 
 
