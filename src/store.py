@@ -9,6 +9,7 @@ Two kinds of tables:
     agent_activity, champions): append-only, every row gets a unique event_id
 """
 import os
+import time
 import uuid
 from pathlib import Path
 
@@ -30,6 +31,7 @@ SCHEMAS = {
     "weather_reports": (["headline", "body", "generated_by", "trigger_type", "facts", "for_date", "run_id"], []),
     "agent_activity": (["agent", "decision", "detail", "run_id"], []),
     "champions": (["payload", "run_id"], []),
+    "explanations": (["method", "metric", "feature", "note", "run_id"], ["value"]),
 }
 LOG_TABLES = set(SCHEMAS)
 
@@ -64,6 +66,21 @@ def _fg(name):
     return _fgs[name]
 
 
+def _read_fg(name, tries=3):
+    """Read a feature group; retry transient Hopsworks timeouts, but not 'table is simply empty' errors."""
+    last = None
+    for i in range(tries):
+        try:
+            return _fg(name).read()
+        except Exception as e:
+            last = e
+            msg = str(e)
+            if "No hudi properties" in msg or "no data has been written" in msg or "Could not find feature group" in msg:
+                break
+            time.sleep(5 * (i + 1))
+    raise last
+
+
 def _utc_naive(series):
     return pd.to_datetime(series, utc=True).dt.tz_localize(None)
 
@@ -84,7 +101,7 @@ def read_table(name):
     """Return the whole table as a DataFrame indexed by time, or None if it doesn't exist yet."""
     if BACKEND == "hopsworks":
         try:
-            df = _fg(name).read()
+            df = _read_fg(name)
         except Exception as e:
             print(f"NOTE: table {name} not readable yet ({type(e).__name__})")
             return None
@@ -149,7 +166,7 @@ def read_rows(name):
     """Return a log table (sorted by time, plain integer index), or None if it doesn't exist yet."""
     if BACKEND == "hopsworks":
         try:
-            df = _fg(name).read()
+            df = _read_fg(name)
         except Exception as e:
             print(f"NOTE: table {name} not readable yet ({type(e).__name__})")
             return None
