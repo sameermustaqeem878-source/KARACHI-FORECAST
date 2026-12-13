@@ -6,7 +6,13 @@
 Two kinds of tables:
   * time tables (raw_observations, weather_features, forecasts): one row per `time`, upserted by it
   * log tables (forecast_ledger, agent_call_log, failure_log, drift_log, alerts, weather_reports,
-    agent_activity, champions): append-only, every row gets a unique event_id
+    agent_activity, explanations, champions): append-only, every row gets a unique event_id
+
+Hopsworks starts one Spark job for EVERY insert, and the free project only has 6 CPU cores, so too many
+inserts make jobs fail with "exceeded quota". Therefore on Hopsworks:
+  * all log tables except `champions` live in ONE feature group (kf_logs, column table_name tells them apart)
+  * one run writes all its logs with ONE insert (append_many)
+  * every insert waits until its job has finished (KF_WAIT_JOBS=0 switches that off)
 """
 import os
 import time
@@ -35,6 +41,16 @@ SCHEMAS = {
 }
 LOG_TABLES = set(SCHEMAS)
 
+# log tables that share one physical feature group on Hopsworks
+POOL = "kf_logs"
+POOLED = sorted(LOG_TABLES - {"champions"})
+_POOL_STR = sorted({c for t in POOLED for c in SCHEMAS[t][0]} | {"table_name"})
+_POOL_NUM = sorted({c for t in POOLED for c in SCHEMAS[t][1]})
+assert not set(_POOL_STR) & set(_POOL_NUM), "a column is text in one log table and numeric in another"
+
+WAIT_FOR_JOBS = os.getenv("KF_WAIT_JOBS", "1") == "1"
+POOL_CACHE_SECONDS = 60
+
 TEXT_COLUMNS = {"run_id": str, "issued_at": str, "data_until": str, "models": str}
 
 # feature group version per table (bump a version to start a table again with a new schema)
@@ -42,6 +58,7 @@ VERSIONS = {"forecasts": 2}
 
 _project = None
 _fgs = {}
+_pool_cache = {"t": 0.0, "df": None}
 
 
 def project():
@@ -55,7 +72,7 @@ def project():
 
 def _fg(name):
     if name not in _fgs:
-        pk = ["event_id"] if name in LOG_TABLES else ["time"]
+        pk = ["event_id"] if (name in LOG_TABLES or name == POOL) else ["time"]
         fs = project().get_feature_store()
         kw = dict(name=name, version=VERSIONS.get(name, 1), primary_key=pk, event_time="time", description=name)
         try:        # HUDI = upsert by primary key, works with the plain Python client
@@ -64,6 +81,17 @@ def _fg(name):
             print(f"HUDI format not usable ({type(e).__name__}: {str(e)[:120]}); using the Hopsworks default")
             _fgs[name] = fs.get_or_create_feature_group(**kw)
     return _fgs[name]
+
+
+def _insert(fg, df):
+    """Insert and (by default) wait for the materialization job, so that jobs run one after another."""
+    if WAIT_FOR_JOBS:
+        try:
+            fg.insert(df, wait=True)
+            return
+        except TypeError:       # older hsfs without the `wait` argument
+            pass
+    fg.insert(df)
 
 
 def _read_fg(name, tries=3):
@@ -136,7 +164,7 @@ def upsert(name, df):
     df = df.copy()
     df.index.name = "time"
     if BACKEND == "hopsworks":
-        _fg(name).insert(_hopsworks_types(df.reset_index()))   # Hopsworks upserts on the primary key
+        _insert(_fg(name), _hopsworks_types(df.reset_index()))   # Hopsworks upserts on the primary key
         return
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     old = read_table(name)
@@ -145,16 +173,53 @@ def upsert(name, df):
 
 
 # ------------------------------------------------------------------ log tables
+def _prepare(rows):
+    df = pd.DataFrame(rows)
+    df["time"] = _utc_naive(df["time"])
+    df.insert(0, "event_id", [uuid.uuid4().hex for _ in range(len(df))])
+    return df
+
+
+def _pool_frame(parts):
+    """Rows of several log tables -> one frame with the columns of the pooled feature group."""
+    df = pd.concat(parts, ignore_index=True)
+    for c in _POOL_STR:
+        df[c] = df[c].fillna("").astype(str).astype(object) if c in df.columns else ""
+    for c in _POOL_NUM:
+        df[c] = pd.to_numeric(df[c], errors="coerce") if c in df.columns else float("nan")
+        df[c] = df[c].astype("float64")
+    return df[["event_id", "time"] + _POOL_STR + _POOL_NUM]
+
+
+def append_many(buffers):
+    """buffers: {table name: [row dicts]}. On Hopsworks all pooled tables go in ONE insert."""
+    buffers = {n: r for n, r in buffers.items() if r}
+    if not buffers:
+        return
+    if BACKEND != "hopsworks":
+        for n, r in buffers.items():
+            append_rows(n, r)
+        return
+    parts = []
+    for n, rows in buffers.items():
+        if n in POOLED:
+            df = _conform(n, _prepare(rows))
+            df["table_name"] = n
+            parts.append(df)
+        else:
+            _insert(_fg(n), _conform(n, _prepare(rows)))
+    if parts:
+        _insert(_fg(POOL), _pool_frame(parts))
+        _pool_cache["df"] = None
+
+
 def append_rows(name, rows):
     """rows: list of dicts, each with a `time` value (UTC). Adds a unique event_id to every row."""
     if not rows:
         return
-    df = pd.DataFrame(rows)
-    df["time"] = _utc_naive(df["time"])
-    df.insert(0, "event_id", [uuid.uuid4().hex for _ in range(len(df))])
     if BACKEND == "hopsworks":
-        _fg(name).insert(_conform(name, df))
-        return
+        return append_many({name: rows})
+    df = _prepare(rows)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     path = DATA_DIR / f"{name}.csv"
     if path.exists():
@@ -162,16 +227,32 @@ def append_rows(name, rows):
     df.to_csv(path, index=False)
 
 
+def _read_pool():
+    """The pooled log feature group, cached for a minute (one read serves several tables)."""
+    if _pool_cache["df"] is None or time.time() - _pool_cache["t"] > POOL_CACHE_SECONDS:
+        df = _read_fg(POOL)
+        _pool_cache["df"], _pool_cache["t"] = df, time.time()
+    return _pool_cache["df"]
+
+
 def read_rows(name):
     """Return a log table (sorted by time, plain integer index), or None if it doesn't exist yet."""
     if BACKEND == "hopsworks":
         try:
-            df = _read_fg(name)
+            df = _read_pool() if name in POOLED else _read_fg(name)
         except Exception as e:
             print(f"NOTE: table {name} not readable yet ({type(e).__name__})")
             return None
         if df is None or df.empty:
             return None
+        if name in POOLED:
+            df = df[df["table_name"] == name]
+            if df.empty:
+                return None
+            strs, nums = SCHEMAS[name]
+            df = df[["event_id", "time"] + strs + nums].copy()
+        else:
+            df = df.copy()
         df["time"] = _utc_naive(df["time"])
         return df.sort_values("time").reset_index(drop=True)
     path = DATA_DIR / f"{name}.csv"

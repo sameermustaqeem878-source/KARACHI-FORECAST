@@ -45,6 +45,9 @@ def run(ctx: Ctx):
         log.decision(AGENT, "skipped", "no feature data yet - run the feature pipeline first")
         return {"ok": False}
 
+    # a few missing hours in the newest rows (API downtime) must not kill the forecast: carry the last value forward
+    all_df = all_df.copy()
+    all_df[TARGET_COLS] = all_df[TARGET_COLS].ffill(limit=6)
     rows = all_df.index[-24:]
     latest = rows[-1]
     age_h = (ctx.now - latest) / pd.Timedelta(hours=1)
@@ -69,8 +72,14 @@ def run(ctx: Ctx):
         else:
             try:
                 p = _predict_metric(champ, t, all_df, rows)
-                if p.isna().any():
-                    raise ValueError("model returned NaN")
+                bad = p.isna()
+                if bad.all():
+                    feat_nan = all_df.loc[rows, [c for c in all_df.columns if not c.startswith("target_")]].isna().mean().mean()
+                    raise ValueError(f"model returned NaN for all 24 hours (current value missing in "
+                                     f"{int(all_df.loc[rows, t].isna().sum())} of 24 rows, {feat_nan:.0%} of all features missing)")
+                if bad.any():       # only some hours: those hours use the naive value
+                    log.decision(AGENT, "partial_naive", f"{t}: {int(bad.sum())} of 24 hours had no model output -> naive for those")
+                    p = p.fillna(naive)
                 series, family = p, champ["family"]
             except Exception as e:
                 msg = f"{type(e).__name__}: {e}"
