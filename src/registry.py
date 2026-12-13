@@ -40,25 +40,39 @@ def save_bundle(version, name, bundle):
     joblib.dump(bundle, d / f"{name}.joblib", compress=3)
 
 
+def _get_model(mr, mname):
+    """Hopsworks returns None (or raises, depending on the version) when the model does not exist."""
+    try:
+        return mr.get_model(mname, version=1)
+    except Exception:
+        return None
+
+
 def _upload(version, name, info):
     mr = store.project().get_model_registry()
     mname = _model_name(version, name)
-    try:
-        mr.get_model(mname, version=1)
+    if _get_model(mr, mname) is not None:
         return                                   # already uploaded
-    except Exception:
-        pass
     metrics = {k: float(info[k]) for k in ("rmse", "mae", "r2", "brier", "auc") if isinstance(info.get(k), (int, float))}
     model = mr.python.create_model(name=mname, metrics=metrics or None,
                                    description=f"{name} ({info.get('family')}) trained {info.get('trained_at', '')}")
-    model.save(str(MODELS_DIR / version / f"{name}.joblib"))
+    path = str(MODELS_DIR / version / f"{name}.joblib")
+    try:                                         # by default Hopsworks MOVES the file; we want a copy
+        model.save(path, keep_original_files=True)
+    except TypeError:                            # older client without that option
+        model.save(path)
+    print(f"model registry: uploaded {mname}")
 
 
 def load_bundle(version, name):
     path = MODELS_DIR / version / f"{name}.joblib"
     if not path.exists() and _hops():
         mr = store.project().get_model_registry()
-        src = Path(mr.get_model(_model_name(version, name), version=1).download())
+        mname = _model_name(version, name)
+        model = _get_model(mr, mname)
+        if model is None:
+            raise FileNotFoundError(f"model {mname} is not in the Hopsworks Model Registry")
+        src = Path(model.download())
         f = src if src.is_file() else next(src.rglob("*.joblib"))
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(f, path)
