@@ -1,5 +1,5 @@
 """Run log. Collects every log row of one agent run in memory and writes them to the feature store
-at the end (one insert per table; this matters on Hopsworks where each insert starts a job).
+at the end (one insert for all tables; this matters on Hopsworks where each insert starts a Spark job).
 
 Tables:
   forecast_ledger  every forecast (time, metric, forecast, ...) + the shared agent state
@@ -37,11 +37,8 @@ class RunLog:
                           "detail": str(detail)[:300]}, default=str))
 
     def flush(self):
-        for table, rows in self.buf.items():
-            if not rows:
-                continue
-            try:
-                store.append_rows(table, rows)
-            except Exception as e:   # never let logging kill the run
-                print(f"WARNING: could not write {table}: {type(e).__name__}: {e}")
-            self.buf[table] = []
+        try:
+            store.append_many(self.buf)        # ONE insert for the whole run on Hopsworks
+        except Exception as e:                 # never let logging kill the run
+            print(f"WARNING: could not write the run log: {type(e).__name__}: {e}")
+        self.buf = {t: [] for t in TABLES}
