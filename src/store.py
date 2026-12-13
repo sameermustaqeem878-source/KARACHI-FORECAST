@@ -54,7 +54,12 @@ POOL_CACHE_SECONDS = 60
 TEXT_COLUMNS = {"run_id": str, "issued_at": str, "data_until": str, "models": str}
 
 # feature group version per table (bump a version to start a table again with a new schema)
-VERSIONS = {"forecasts": 2}
+VERSIONS = {"forecasts": 3, "weather_features": 2, "raw_observations": 2}
+
+# Hudi needs a NUMBER as precombine key. By default it is the first primary key (`time`, a timestamp), and
+# every UPDATE of an existing hour then crashed the Spark job (ClassCastException: Instant -> Long).
+# So the time tables get a `ts` column (epoch seconds) that is used as precombine key (hidden when reading).
+TIME_TABLES = {"raw_observations", "weather_features", "forecasts"}
 
 _project = None
 _fgs = {}
@@ -75,6 +80,8 @@ def _fg(name):
         pk = ["event_id"] if (name in LOG_TABLES or name == POOL) else ["time"]
         fs = project().get_feature_store()
         kw = dict(name=name, version=VERSIONS.get(name, 1), primary_key=pk, event_time="time", description=name)
+        if name in TIME_TABLES:
+            kw["hudi_precombine_key"] = "ts"
         try:        # HUDI = upsert by primary key, works with the plain Python client
             _fgs[name] = fs.get_or_create_feature_group(time_travel_format="HUDI", **kw)
         except Exception as e:
@@ -143,6 +150,7 @@ def read_table(name):
         if df is None or df.empty:
             return None
         df["time"] = _utc_naive(df["time"])
+        df = df.drop(columns=["ts"], errors="ignore")
         return df.drop_duplicates("time", keep="last").set_index("time").sort_index()
     path = DATA_DIR / f"{name}.csv"
     if not path.exists():
@@ -171,7 +179,9 @@ def upsert(name, df):
     df = df.copy()
     df.index.name = "time"
     if BACKEND == "hopsworks":
-        _insert(_fg(name), _hopsworks_types(df.reset_index()))   # Hopsworks upserts on the primary key
+        flat = df.reset_index()
+        flat["ts"] = (flat["time"] - pd.Timestamp("1970-01-01")) // pd.Timedelta("1s")   # precombine key
+        _insert(_fg(name), _hopsworks_types(flat))   # Hopsworks upserts on the primary key
         return
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     old = read_table(name)
