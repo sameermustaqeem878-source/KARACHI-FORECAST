@@ -53,7 +53,7 @@ def _upload(version, name, info):
     mname = _model_name(version, name)
     if _get_model(mr, mname) is not None:
         return                                   # already uploaded
-    metrics = {k: float(info[k]) for k in ("rmse", "mae", "r2", "brier", "auc") if isinstance(info.get(k), (int, float))}
+    metrics = {k: float(info[k]) for k in ("rmse", "mae", "r2", "brier", "roc_auc") if isinstance(info.get(k), (int, float))}
     model = mr.python.create_model(name=mname, metrics=metrics or None,
                                    description=f"{name} ({info.get('family')}) trained {info.get('trained_at', '')}")
     path = str(MODELS_DIR / version / f"{name}.joblib")

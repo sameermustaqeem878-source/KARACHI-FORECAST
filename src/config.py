@@ -3,8 +3,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-LAT = float(os.getenv("LAT", "24.8607"))
-LON = float(os.getenv("LON", "67.0011"))
+LAT = float(os.getenv("LAT") or "24.8607")
+LON = float(os.getenv("LON") or "67.0011")
 CITY = "Karachi"
 
 OPENWEATHER_KEY = os.getenv("OPENWEATHER_KEY")

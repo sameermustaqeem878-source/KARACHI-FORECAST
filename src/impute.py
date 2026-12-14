@@ -18,6 +18,13 @@ INTERP_LIMIT = 6
 PRECIP_ZERO_LIMIT = 3
 
 
+def _short_gaps(s, limit):
+    """True for missing values that belong to a gap of at most `limit` hours."""
+    na = s.isna()
+    length = na.groupby((~na).cumsum()).transform("sum")
+    return na & (length <= limit)
+
+
 def impute(raw):
     """raw: DataFrame indexed by time with the fused columns. Returns a gap-free hourly frame."""
     df = raw[[c for c in INPUT_COLS if c in raw.columns]].astype(float).copy()
@@ -30,9 +37,10 @@ def impute(raw):
 
     df["n_imputed"] = df.isna().sum(axis=1)
 
-    df["precipitation"] = df["precipitation"].fillna(0.0, limit=PRECIP_ZERO_LIMIT)
+    df["precipitation"] = df["precipitation"].mask(_short_gaps(df["precipitation"], PRECIP_ZERO_LIMIT), 0.0)
     for c in df.columns.drop(["n_imputed", "precipitation"]):
-        df[c] = df[c].interpolate(limit=INTERP_LIMIT, limit_area="inside")
+        filled = df[c].interpolate(limit_area="inside")
+        df[c] = df[c].mask(_short_gaps(df[c], INTERP_LIMIT), filled)
     for c in df.columns.drop("n_imputed"):
         df[c] = df[c].fillna(df[c].shift(24))
 
