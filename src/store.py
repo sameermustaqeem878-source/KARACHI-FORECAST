@@ -54,12 +54,21 @@ POOL_CACHE_SECONDS = 60
 TEXT_COLUMNS = {"run_id": str, "issued_at": str, "data_until": str, "models": str}
 
 # feature group version per table (bump a version to start a table again with a new schema)
-VERSIONS = {"forecasts": 3, "weather_features": 2, "raw_observations": 2}
+VERSIONS = {"forecasts": 3, "weather_features": 2, "raw_observations": 3}
 
 # Hudi needs a NUMBER as precombine key. By default it is the first primary key (`time`, a timestamp), and
 # every UPDATE of an existing hour then crashed the Spark job (ClassCastException: Instant -> Long).
 # So the time tables get a `ts` column (epoch seconds) that is used as precombine key (hidden when reading).
 TIME_TABLES = {"raw_observations", "weather_features", "forecasts"}
+
+# fixed columns of raw_observations: the backfill and the hourly run see different sources and
+# number types, but Hopsworks needs the same schema on every insert
+RAW_NUMERIC = """temp_ow humidity_ow pressure_ow wind_speed_ow wind_dir_ow precip_ow
+    pm2_5_ow pm10_ow o3_ow no2_ow
+    aqi_aqicn pm2_5_aqicn pm10_aqicn o3_aqicn no2_aqicn
+    temp_om humidity_om precip_om wind_speed_om wind_dir_om uv_om pressure_om aqi_om pm2_5_om pm10_om
+    temperature humidity wind_speed wind_direction pressure precipitation uv_index
+    pm2_5 pm10 o3 no2 aqi""".split()
 
 _project = None
 _fgs = {}
@@ -138,6 +147,15 @@ def _conform(name, df):
     return df[["event_id", "time"] + strs + nums]
 
 
+def _conform_raw(df):
+    """All raw_observations columns, numbers as double (missing sources stay empty)."""
+    out = pd.DataFrame(index=df.index)
+    for c in RAW_NUMERIC:
+        out[c] = pd.to_numeric(df[c], errors="coerce").astype("float64") if c in df.columns else float("nan")
+    out["aqi_source"] = df["aqi_source"].fillna("").astype(str).astype(object) if "aqi_source" in df.columns else ""
+    return out
+
+
 # ------------------------------------------------------------------ time tables
 def read_table(name):
     """Return the whole table as a DataFrame indexed by time, or None if it doesn't exist yet."""
@@ -179,6 +197,8 @@ def upsert(name, df):
     df = df.copy()
     df.index.name = "time"
     if BACKEND == "hopsworks":
+        if name == "raw_observations":
+            df = _conform_raw(df)
         flat = df.reset_index()
         flat["ts"] = (flat["time"] - pd.Timestamp("1970-01-01")) // pd.Timedelta("1s")   # precombine key
         _insert(_fg(name), _hopsworks_types(flat))   # Hopsworks upserts on the primary key
