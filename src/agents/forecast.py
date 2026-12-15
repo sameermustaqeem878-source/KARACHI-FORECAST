@@ -19,6 +19,7 @@ from src.models import classical
 
 AGENT = "forecast"
 MAX_DATA_AGE_H = 3
+MAX_FILL_H = 6              # forecast hours with no model/naive value (data gap) are interpolated up to this many hours
 CLIP = {"aqi": (0, 500), "humidity": (0, 100), "rain_probability": (0, 100)}
 
 
@@ -89,6 +90,14 @@ def run(ctx: Ctx):
         out[t] = series.reindex(target_times).fillna(naive).values
         used[t] = {"family": family, "version": champ["version"] if champ and family != "naive" else None}
 
+    # hours whose input rows are missing (API downtime) come out empty: join them to their neighbours so the
+    # forecast is a continuous 24-hour line (wind uses sin/cos, so it can be interpolated safely below)
+    gap_hours = int(out.isna().any(axis=1).sum())
+    if gap_hours:
+        log.decision(AGENT, "gaps_filled", f"{gap_hours} of 24 forecast hours had no value (missing input data) "
+                     f"-> interpolated (max {MAX_FILL_H} h in a row)")
+        out = out.interpolate(method="time", limit=MAX_FILL_H, limit_direction="both")
+
     # wind direction from the predicted sin/cos
     out["wind_direction"] = np.rad2deg(np.arctan2(out["wind_sin"], out["wind_cos"])) % 360
 
@@ -98,7 +107,8 @@ def run(ctx: Ctx):
         if rain is None:
             raise ValueError("no rain champion")
         rb = registry.load_bundle(rain["version"], rain["file"])
-        out["rain_probability"] = (classical.predict_rain(rb, all_df, rows).values) * 100
+        pr = pd.Series(classical.predict_rain(rb, all_df, rows).values, index=out.index)
+        out["rain_probability"] = pr.interpolate(method="time", limit=MAX_FILL_H, limit_direction="both") * 100
         used["rain_probability"] = {"family": rb["family"], "version": rain["version"]}
     except Exception as e:
         out["rain_probability"] = (out["precipitation"] >= 0.1).astype(float) * 100
