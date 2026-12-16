@@ -2,13 +2,36 @@
 
 Run:   python -m src.feature_pipeline
 Safe to run twice in the same hour (upsert by time).
+Hours missed by earlier runs are filled from Open-Meteo history.
 """
-from src import sources, store
+import pandas as pd
+
+from src import history, sources, store
 from src.backfill import build_feature_table
-from src.fuse import fuse_records
+from src.fuse import fuse_frame, fuse_records
 
 WINDOW_HOURS = 24 * 7      # history needed for lags / rolling windows / imputation
 UPDATE_ROWS = 96           # recent rows re-written each run (targets of older rows get filled in)
+
+
+def fill_gaps(raw):
+    """Add the hours missing from the last week (skipped or failed runs). Stored rows are not changed."""
+    end = raw.index.max()
+    gaps = pd.date_range(end - pd.Timedelta(hours=WINDOW_HOURS - 1), end, freq="h").difference(raw.index)
+    if gaps.empty:
+        return raw
+    om = history.fetch_openmeteo_history(past_days=8)
+    if om.empty:
+        print(f"{len(gaps)} hours missing and history is unavailable; continuing with gaps.")
+        return raw
+    repair = fuse_frame(om)
+    repair = repair[repair.index.isin(gaps)]
+    if repair.empty:
+        return raw
+    repair.index.name = "time"
+    store.upsert("raw_observations", repair)
+    print(f"Filled {len(repair)} of {len(gaps)} missing hours from Open-Meteo history.")
+    return raw.combine_first(repair).sort_index()
 
 
 def run():
@@ -20,7 +43,8 @@ def run():
 
     stored = store.read_table("raw_observations")
     # Hopsworks may still be materialising the row we just wrote, so always include `new` ourselves
-    raw = (new if stored is None else new.combine_first(stored)).sort_index().tail(WINDOW_HOURS)
+    raw = (new if stored is None else new.combine_first(stored)).sort_index()
+    raw = fill_gaps(raw).tail(WINDOW_HOURS)
     feats = build_feature_table(raw)
     store.upsert("weather_features", feats.tail(UPDATE_ROWS))
 

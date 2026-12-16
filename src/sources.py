@@ -6,6 +6,7 @@ import pandas as pd
 from src import config
 
 MAX_STATION_KM = 50  # reject an AQICN station farther than this from the city
+MAX_READING_AGE_H = 3  # reject an AQICN reading older than this
 
 
 def _get(url, params=None, retries=3):
@@ -65,6 +66,15 @@ def _station_distance_km(data):
 
 
 def _parse_aqicn(data, distance_km):
+    stamp = data.get("time", {}).get("iso")
+    try:
+        fresh = pd.Timestamp.now("UTC") - pd.Timestamp(stamp) <= pd.Timedelta(hours=MAX_READING_AGE_H)
+    except (TypeError, ValueError):     # missing, unreadable or without a timezone
+        fresh = False
+    if not fresh:
+        print(f"AQICN: reading is stale or has no usable time ({stamp!r}); skipping this source.")
+        return {}
+
     iaqi = data.get("iaqi", {})
 
     def val(name):
@@ -135,6 +145,8 @@ def fetch_openmeteo():
         "latitude": config.LAT, "longitude": config.LON,
         "current": "temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m,"
                    "wind_direction_10m,uv_index,surface_pressure",
+        # hourly rain (sum of the preceding hour), the same quantity the backfill trains on
+        "hourly": "precipitation", "past_hours": 1, "forecast_hours": 1,
     })
     a = _get("https://air-quality-api.open-meteo.com/v1/air-quality", {
         "latitude": config.LAT, "longitude": config.LON,
@@ -148,7 +160,8 @@ def fetch_openmeteo():
         c = w["current"]
         rec["temp_om"] = c["temperature_2m"]
         rec["humidity_om"] = c["relative_humidity_2m"]
-        rec["precip_om"] = c["precipitation"]
+        rain = dict(zip(w["hourly"]["time"], w["hourly"]["precipitation"]))
+        rec["precip_om"] = rain.get(rec["time"].strftime("%Y-%m-%dT%H:00"))
         rec["wind_speed_om"] = c["wind_speed_10m"]      # already km/h
         rec["wind_dir_om"] = c["wind_direction_10m"]
         rec["uv_om"] = c["uv_index"]

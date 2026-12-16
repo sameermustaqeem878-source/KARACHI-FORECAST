@@ -5,8 +5,8 @@ Strategy (document this in the README):
   - wind direction: circular mean (so 350 deg and 10 deg average to 0, not 180)
   - UV index: Open-Meteo only (no other source provides it)
   - AQI: priority order, never averaged (sources use different methods):
-        1) AQICN (real station: Karachi US Consulate; live only, no history)
-        2) Open-Meteo US AQI (live AND history, so training data stays consistent)
+        1) Open-Meteo US AQI (live AND history, so training and live data stay consistent)
+        2) AQICN station (live only, no history; used when Open-Meteo is missing)
         3) US AQI computed from OpenWeather PM2.5
     The column `aqi_source` records which one was used.
   - pollutants pm2_5, pm10 (ug/m3): first available of OpenWeather, Open-Meteo; o3, no2: OpenWeather
@@ -75,8 +75,8 @@ def fuse_frame(df):
     aqi_ow = pd.Series(pm25_to_aqi(df["pm2_5_ow"]) if "pm2_5_ow" in df.columns else np.nan,
                        index=df.index)
     candidates = pd.DataFrame({
-        "aqicn": df["aqi_aqicn"] if "aqi_aqicn" in df.columns else np.nan,
         "openmeteo": df["aqi_om"] if "aqi_om" in df.columns else np.nan,
+        "aqicn": df["aqi_aqicn"] if "aqi_aqicn" in df.columns else np.nan,
         "openweather_pm2_5": aqi_ow,
     }, index=df.index)
     out["aqi"] = candidates.bfill(axis=1).iloc[:, 0]
