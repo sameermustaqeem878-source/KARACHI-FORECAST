@@ -29,6 +29,8 @@ except Exception:
 import plotly.express as px
 import plotly.graph_objects as go
 
+import dashboard
+import ui
 from src import registry, run_hourly, store
 from src.agents import drift as drift_cfg
 from src.agents.common import compass, load_state, to_local
@@ -206,10 +208,11 @@ def hourly_series(s, max_gap=GAP_HOURS):
 
 
 def show_fig(fig):
+    ui.style_chart(fig)
     try:
-        st.plotly_chart(fig, width="stretch")
+        st.plotly_chart(fig, width="stretch", config={"displayModeBar": False, "scrollZoom": False})
     except Exception:
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False, "scrollZoom": False})
 
 
 def show_df(df, **kw):
@@ -314,6 +317,8 @@ def fig_rain(fc):
             )
         )
     f.update_layout(yaxis2=dict(overlaying="y", side="right", range=[0, 100], title="%"))
+    top = max(1.0, safe_float(fc["precipitation"].max()) * 1.2)  # trace rain stays visibly small
+    f.update_layout(yaxis_range=[0, top])
     return layout(f, "Rain: amount and probability", "mm/h")
 
 
@@ -335,6 +340,20 @@ def fig_wind_dir(fc):
     )
     f.update_yaxes(tickvals=[0, 90, 180, 270, 360], ticktext=["N", "E", "S", "W", "N"], range=[0, 360])
     return layout(f, "Wind direction", "")
+
+
+def forecast_charts(fc, obs):
+    # charts
+    left, right = st.columns(2)
+    with left:
+        show_fig(fig_metric(fc, obs, "aqi", COLORS["aqi"]))
+        show_fig(fig_rain(fc))
+        show_fig(fig_metric(fc, obs, "uv_index", COLORS["uv_index"]))
+        show_fig(fig_wind_dir(fc))
+    with right:
+        show_fig(fig_metric(fc, obs, "temperature", COLORS["temperature"]))
+        show_fig(fig_metric(fc, obs, "humidity", COLORS["humidity"]))
+        show_fig(fig_metric(fc, obs, "wind_speed", COLORS["wind_speed"]))
 
 
 def tab_forecast():
@@ -433,17 +452,7 @@ def tab_forecast():
         delta_color="off",
     )
 
-    # charts
-    left, right = st.columns(2)
-    with left:
-        show_fig(fig_metric(fc, obs, "aqi", COLORS["aqi"]))
-        show_fig(fig_rain(fc))
-        show_fig(fig_metric(fc, obs, "uv_index", COLORS["uv_index"]))
-        show_fig(fig_wind_dir(fc))
-    with right:
-        show_fig(fig_metric(fc, obs, "temperature", COLORS["temperature"]))
-        show_fig(fig_metric(fc, obs, "humidity", COLORS["humidity"]))
-        show_fig(fig_metric(fc, obs, "wind_speed", COLORS["wind_speed"]))
+    forecast_charts(fc, obs)
     st.caption(
         "Grey = what was measured in the last 48 hours, colour = forecast. "
         "Models that do not beat the naive baseline (see Models tab) are replaced by the naive forecast."
@@ -769,27 +778,51 @@ def tab_explain():
 # ------------------------------------------------------------------ page
 sync_on_reload(force=False)
 
-st.title("🌤️ Karachi: next 24 hours")
-st.caption("Air quality, temperature, rain, humidity, UV and wind, forecast every hour by a multi-agent pipeline.")
-with st.sidebar:
-    st.markdown("### Dashboard")
+ui.setup()
+
+
+def page_home():
+    dashboard.home(get_table("forecasts"), get_table("weather_features"), get_state(), get_rows("weather_reports"))
+
+
+def page_alerts():
+    dashboard.alerts(get_state())
+
+
+def page_reports():
+    dashboard.reports(get_rows("weather_reports"))
+
+
+def page_settings():
     if st.button("Refresh data"):
         st.cache_data.clear()
         sync_on_reload(force=True)
         st.rerun()
-    if st.session_state.get("last_sync_status"):
-        st.caption(st.session_state["last_sync_status"])
-    st.caption(f"Data source: {store.BACKEND}. Data is cached for {TTL // 60} minutes.")
-    st.caption("Times are Karachi time (UTC+5).")
+    st.caption(st.session_state.get("last_sync_status", ""))
+    st.caption(f"Data source: {store.BACKEND}. Data is cached for {TTL // 60} minutes. Times are Karachi time.")
+
 
 VIEWS = {
-    "Forecast": tab_forecast,
-    "Agent activity": tab_agents,
-    "Drift": tab_drift,
-    "Failures": tab_failures,
-    "Models": tab_models,
-    "EDA": tab_eda,
-    "Explainability": tab_explain,
+    "🏠 Dashboard": page_home,
+    "🔔 Alerts": page_alerts,
+    "📄 Reports": page_reports,
+    "📈 Forecast details": tab_forecast,
+    "🤖 Agent logs": tab_agents,
+    "🌊 Drift": tab_drift,
+    "⚠️ Failures": tab_failures,
+    "🧠 Models": tab_models,
+    "🔍 EDA": tab_eda,
+    "💡 Explainability": tab_explain,
+    "⚙️ Settings": page_settings,
 }
-view = st.radio("Section", list(VIEWS), horizontal=True, label_visibility="collapsed")
+with st.sidebar:
+    st.markdown("## ☁️ WeatherSense AI")
+    st.caption("Karachi, Pakistan")
+    view = st.session_state.get("view", next(iter(VIEWS)))
+    for name in VIEWS:
+        st.button(name, key=f"nav-{name}", use_container_width=True, type="primary" if name == view else "secondary",
+                  on_click=st.session_state.__setitem__, args=("view", name))
+    dashboard.status(get_table("forecasts"))
+if view not in list(VIEWS)[:2]:  # Dashboard and Alerts draw their own headers
+    st.subheader(view)
 safe(VIEWS[view])
