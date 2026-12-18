@@ -84,6 +84,18 @@ def project():
     return _project
 
 
+def _no_statistics(fg):
+    """Hopsworks starts an extra `<table>_compute_stats` Spark job after every insert. We do not use those
+    statistics, and the job overlaps with the next insert, so with only 6 CPU cores the next job can fail."""
+    try:
+        cfg = fg.statistics_config
+        if getattr(cfg, "enabled", True):
+            fg.statistics_config = {"enabled": False, "histograms": False, "correlations": False}
+            fg.update_statistics_config()
+    except Exception as e:
+        print(f"NOTE: could not switch statistics off for {getattr(fg, 'name', '?')}: {type(e).__name__}")
+
+
 def _fg(name):
     if name not in _fgs:
         pk = ["event_id"] if (name in LOG_TABLES or name == POOL) else ["time"]
@@ -92,10 +104,12 @@ def _fg(name):
         if name in TIME_TABLES:
             kw["hudi_precombine_key"] = "ts"
         try:        # HUDI = upsert by primary key, works with the plain Python client
-            _fgs[name] = fs.get_or_create_feature_group(time_travel_format="HUDI", **kw)
+            fg = fs.get_or_create_feature_group(time_travel_format="HUDI", **kw)
         except Exception as e:
             print(f"HUDI format not usable ({type(e).__name__}: {str(e)[:120]}); using the Hopsworks default")
-            _fgs[name] = fs.get_or_create_feature_group(**kw)
+            fg = fs.get_or_create_feature_group(**kw)
+        _no_statistics(fg)
+        _fgs[name] = fg
     return _fgs[name]
 
 
