@@ -1,8 +1,9 @@
 """Statistical family: SARIMAX with a daily (24 h) seasonal cycle, one model per metric.
 
 Validation: the model is fitted once on the training period. For every `stride`-th validation
-row t, the fitted parameters are applied to all data up to t (res.extend) and a 24-step
-forecast is made; its last value is the prediction for t+24 (same target as the other models).
+row t, the fitted parameters are applied to the last 30 days up to t (smooth) and a 24-step
+forecast is made; its last value is the prediction for t+24 (same target as the other models and
+the same code path as forecast_next24, which the Forecast Agent uses).
 """
 import numpy as np
 import pandas as pd
@@ -32,10 +33,13 @@ def fit_and_rolling(all_df, train_rows, val_rows, metric, stride=3):
 
     preds = pd.Series(np.nan, index=val_rows)
     for t in val_rows[::stride]:
-        new = s.loc[fit_end + pd.Timedelta(hours=1): t]
-        if new.empty:
+        window = s.loc[:t].iloc[-TRAIN_HOURS:]
+        if len(window) < TRAIN_HOURS // 2:
             continue
-        preds[t] = float(res.extend(new).forecast(HORIZON).iloc[-1])
+        try:
+            preds[t] = float(_model(window).smooth(res.params).forecast(HORIZON).iloc[-1])
+        except Exception:
+            continue        # one bad window must not lose the whole metric
 
     bundle = {"family": "sarimax", "metric": metric, "params": np.asarray(res.params),
               "order": ORDER, "seasonal_order": SEASONAL_ORDER}

@@ -101,19 +101,24 @@ def _fg(name):
 
 def _insert(fg, df):
     """Insert and (by default) wait for the materialization job, so that jobs run one after another.
-    If the job itself fails, the data is already in Hopsworks' queue and the next successful job for this
-    table picks it up, so we warn and carry on instead of stopping the whole run."""
+    * job failed inside Hopsworks: the data is already queued there, so warn and carry on
+    * Kafka timeout (network hiccup before anything was sent): retry, finally insert without waiting"""
     if WAIT_FOR_JOBS:
-        try:
-            fg.insert(df, wait=True)
-            return
-        except TypeError:       # older hsfs without the `wait` argument
-            pass
-        except Exception as e:
-            if type(e).__name__ == "JobExecutionException":
-                print(f"WARNING: materialization job of {fg.name} failed ({e}); data is queued, carrying on")
+        for attempt in range(3):
+            try:
+                fg.insert(df, wait=True)
                 return
-            raise
+            except TypeError:       # older hsfs without the `wait` argument
+                break
+            except Exception as e:
+                if type(e).__name__ == "JobExecutionException":
+                    print(f"WARNING: materialization job of {fg.name} failed ({e}); data is queued, carrying on")
+                    return
+                if "KafkaException" in type(e).__name__ or "TIMED_OUT" in str(e):
+                    print(f"WARNING: Kafka timeout while inserting into {fg.name} (try {attempt + 1}/3)")
+                    time.sleep(10)
+                    continue
+                raise
     fg.insert(df)
 
 
