@@ -1,10 +1,10 @@
-# 🌦️ Karachi Weather & Air Quality Forecast
+#  Karachi Weather & Air Quality Forecast
 
 An end-to-end **Machine Learning and Agentic AI platform** designed to forecast weather conditions and air quality in Karachi, Pakistan, up to **24 hours ahead**. The system automatically collects data from multiple APIs, performs data fusion and feature engineering, trains and evaluates forecasting models, and generates intelligent weather alerts and reports.
 
 The platform combines traditional machine learning, time-series forecasting, and multi-agent AI workflows to deliver automated, data-driven weather intelligence.
 
-## 🎯 Forecasting Capabilities
+##  Forecasting Capabilities
 
 The system forecasts the following weather and air-quality metrics:
 
@@ -19,7 +19,7 @@ The system forecasts the following weather and air-quality metrics:
 | Wind Speed | Wind speed in km/h |
 | Wind Direction | Predicted wind direction |
 
-## 🛠️ Technology Stack
+##  Technology Stack
 
 | Category | Technologies |
 |---|---|
@@ -39,7 +39,7 @@ The system forecasts the following weather and air-quality metrics:
 
 ---
 
-## 🏗️ System Architecture
+##  System Architecture
 
 The platform follows an automated hourly forecasting pipeline integrated with a multi-agent AI workflow.
 
@@ -103,7 +103,7 @@ The platform follows an automated hourly forecasting pipeline integrated with a 
 
 ---
 
-## 📁 Repository Structure
+##  Repository Structure
 
 ```text
 KARACHI-FORECAST/
@@ -163,7 +163,7 @@ KARACHI-FORECAST/
 
 ---
 
-## 🌐 Data Sources
+##  Data Sources
 
 The platform integrates three external data providers.
 
@@ -199,7 +199,7 @@ The `n_imputed` feature tracks the number of missing base columns before imputat
 
 ---
 
-## ⚙️ Feature Engineering
+##  Feature Engineering
 
 The feature pipeline generates multiple categories of predictive features.
 
@@ -230,7 +230,7 @@ Target values are shifted 24 hours into the future. The latest 24 hourly records
 
 ---
 
-## 🤖 Machine Learning Models
+##  Machine Learning Models
 
 The platform compares multiple forecasting approaches for each metric.
 
@@ -288,7 +288,7 @@ Models that do not outperform the naive baseline use the naive forecasting fallb
 
 ---
 
-## 🧠 Multi-Agent AI System
+##  Multi-Agent AI System
 
 The platform uses LangGraph to coordinate four specialized AI agents through a shared workflow state.
 
@@ -353,7 +353,7 @@ The system maintains logs for:
 
 ---
 
-## 🚨 Alert Thresholds
+##  Alert Thresholds
 
 The alert system evaluates forecast values against predefined thresholds.
 
@@ -375,7 +375,7 @@ The system identifies continuous periods around the peak forecast hour that meet
 
 ---
 
-## 🔄 Automation & CI/CD
+##  Automation & CI/CD
 
 GitHub Actions automates data processing, model training, and agent execution.
 
@@ -388,7 +388,7 @@ GitHub Actions automates data processing, model training, and agent execution.
 
 ---
 
-## 📊 Streamlit Dashboard
+##  Streamlit Dashboard
 
 The Streamlit dashboard provides an interactive interface for monitoring forecasts and system operations.
 
@@ -408,7 +408,7 @@ The Streamlit dashboard provides an interactive interface for monitoring forecas
 
 ---
 
-## 🚀 Installation & Local Setup
+##  Installation & Local Setup
 
 ### Prerequisites
 
@@ -506,7 +506,7 @@ streamlit run app/streamlit_app.py
 
 ---
 
-## ☁️ Deployment
+##  Deployment
 
 ### GitHub Actions Deployment
 
@@ -561,7 +561,7 @@ The application uses `app/requirements.txt` for its dashboard dependencies.
 
 ---
 
-## ⚠️ Known Limitations & Engineering Decisions
+##  Known Limitations & Engineering Decisions
 
 - **AQICN availability:** AQICN station readings may be unavailable or stale. AQI source selection therefore uses the configured fallback logic.
 - **LSTM performance:** With approximately one year of hourly observations, LSTM did not outperform the naive baseline.
@@ -575,7 +575,7 @@ The application uses `app/requirements.txt` for its dashboard dependencies.
 
 ---
 
-## 📌 Project Highlights
+##  Project Highlights
 
 - Multi-source weather and air-quality data integration.
 - Automated hourly data collection and feature engineering.
@@ -592,7 +592,7 @@ The application uses `app/requirements.txt` for its dashboard dependencies.
 
 ---
 
-## 👨‍💻 Author
+##  Author
 
 **Muhammad Sameer Mustaqeem**
 
