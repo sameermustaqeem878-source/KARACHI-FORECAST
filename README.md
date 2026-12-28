@@ -1,220 +1,624 @@
-# Karachi Weather & Air Quality Forecast
+# 🌦️ Karachi Weather & Air Quality Forecast
 
-End-to-end ML pipeline that forecasts six metrics for Karachi, **24 hours ahead**, every hour:
-AQI, temperature, precipitation (mm and rain probability), humidity, UV index, wind (speed and direction).
+An end-to-end **Machine Learning and Agentic AI platform** designed to forecast weather conditions and air quality in Karachi, Pakistan, up to **24 hours ahead**. The system automatically collects data from multiple APIs, performs data fusion and feature engineering, trains and evaluates forecasting models, and generates intelligent weather alerts and reports.
 
-Stack: Python 3.10, Hopsworks (Feature Store + Model Registry), scikit-learn / statsmodels / PyTorch,
-LangGraph + Groq (agents), GitHub Actions (CI/CD), Streamlit (dashboard).
+The platform combines traditional machine learning, time-series forecasting, and multi-agent AI workflows to deliver automated, data-driven weather intelligence.
 
-## Architecture
+## 🎯 Forecasting Capabilities
 
-```
-OpenWeather + AQICN + Open-Meteo
-        |  (hourly, GitHub Actions)
-        v
- Feature pipeline: fuse -> time-align -> impute -> features -> Hopsworks Feature Store
-        |
-        v
- LangGraph graph (one run per hour):  Forecast -> Alert -> Weather Report -> Drift
-        |                                                         |
-        v                                                         v
- Forecast Ledger + logs (Feature Store)              drift found -> triggers training workflow
-                                                                  |
- Daily training (GitHub Actions) -> Model Registry (champion replaced only if better)
-        |
-        v
- Streamlit dashboard (forecasts, report, alerts, EDA, SHAP/LIME, drift, failures)
-```
+The system forecasts the following weather and air-quality metrics:
 
-## Repository layout
-
-| Path | Purpose |
+| Metric | Description |
 |---|---|
-| `src/sources.py` | API clients (OpenWeather, AQICN, Open-Meteo) |
-| `src/fuse.py`, `src/impute.py`, `src/features.py` | Fusing, imputation, feature engineering |
-| `src/feature_pipeline.py`, `src/backfill.py` | Hourly ingestion and historical backfill |
-| `src/store.py` | Storage layer (local CSV or Hopsworks) |
-| `src/models/` | Ridge / Random Forest (`classical.py`), SARIMAX (`sarimax.py`), LSTM (`lstm.py`) |
-| `src/train.py`, `src/evaluate.py`, `src/registry.py` | Training, metrics, champion/challenger logic |
-| `src/explain.py` | SHAP and LIME for champions |
-| `src/agents/` | Forecast, Alert, Report, Drift agents + LangGraph graph + logging |
-| `src/run_hourly.py` | Hourly entry point (features, then agents) |
-| `app/streamlit_app.py` | Dashboard |
-| `.github/workflows/` | `hourly.yml`, `daily_train.yml`, `train_on_drift.yml` |
+| AQI | Air Quality Index |
+| Temperature | Temperature in °C |
+| Precipitation | Expected rainfall in mm |
+| Rain Probability | Probability of rainfall (%) |
+| Humidity | Relative humidity (%) |
+| UV Index | Ultraviolet radiation level |
+| Wind Speed | Wind speed in km/h |
+| Wind Direction | Predicted wind direction |
 
-## Data, fusion and imputation
+## 🛠️ Technology Stack
 
-### Sources
-OpenWeather (current weather + air pollution), AQICN, Open-Meteo (weather, UV, air quality, and years of history used for the backfill). Wind speed is stored in km/h (OpenWeather m/s is multiplied by 3.6).
+| Category | Technologies |
+|---|---|
+| Programming Language | Python 3.10 |
+| Data Processing | Pandas, NumPy |
+| Machine Learning | Scikit-learn |
+| Time-Series Forecasting | SARIMAX, Statsmodels |
+| Deep Learning | PyTorch, LSTM |
+| AI Agents | LangGraph |
+| LLM Integration | Groq |
+| Feature Store | Hopsworks |
+| Model Registry | Hopsworks Model Registry |
+| Explainable AI | SHAP, LIME |
+| Dashboard | Streamlit |
+| Automation | GitHub Actions |
+| Data Sources | OpenWeather, AQICN, Open-Meteo |
 
-### Fusion (`src/fuse.py`)
-All sources are converted to UTC, floored to the hour and fused into **one record per hour**. The per-source columns (`temp_ow`, `temp_om`, ...) are kept in `raw_observations`.
+---
 
-* temperature, humidity, wind speed, pressure, precipitation: **mean** of the sources that have a value
-* wind direction: **circular mean** (350 deg and 10 deg average to 0 deg, not 180)
-* UV index: Open-Meteo only
-* AQI is never averaged (sources use different methods). Priority: (1) AQICN station, (2) Open-Meteo US AQI, (3) US AQI computed from OpenWeather PM2.5. The column `aqi_source` records which one was used.
-* PM2.5 / PM10: first available of OpenWeather, Open-Meteo; O3 / NO2: OpenWeather (AQICN pollutant values are sub-indices, not ug/m3, so they are not mixed in)
-* **AQICN for Karachi is offline:** the nearest station (US Consulate, uid 11790) has not reported since **4 March 2025**. A stale-reading guard skips AQICN when its timestamp is old, so AQI comes from Open-Meteo, which is also what the historical backfill uses (training and live data stay consistent).
+## 🏗️ System Architecture
 
-### Imputation (`src/impute.py`)
-1. Reindex to a strict hourly grid, so every missing hour becomes an explicit empty row.
-2. Wind direction is converted to sin/cos first (359 and 1 degrees interpolate correctly).
-3. Short gaps (up to **6 h**): linear interpolation, only inside the data, never extrapolated.
-   Precipitation: gaps up to **3 h** are filled with 0 mm.
-4. Longer gaps: copy the value from the same hour of the previous day (shift 24 h).
-5. Anything still missing stays empty; such rows are dropped at training time.
-6. `n_imputed` stores how many base columns were missing in that row before imputation (kept as a feature).
-7. Values are clipped to physical ranges (humidity 0-100, no negative AQI / precipitation / UV / wind / pollutants).
+The platform follows an automated hourly forecasting pipeline integrated with a multi-agent AI workflow.
 
-### Features (`src/features.py`)
-* **Base:** aqi, temperature, precipitation, humidity, uv_index, wind_speed, pressure, pm2_5, pm10, o3, no2, wind_sin, wind_cos
-* **Time:** hour, day, month, day of week, sin/cos of hour and of month
-* **Derived:** 1 h and 3 h change (diff1, diff3) of aqi, temperature, humidity, wind_speed, pressure, pm2_5, uv_index; rolling mean and std over 3, 6, 24 h of aqi, temperature, humidity, wind_speed, pressure, pm2_5; 24 h lag of the main variables; 24 h precipitation sum; `n_imputed`
-* **Targets:** `target_X = X` shifted by 24 h (aqi, temperature, precipitation, humidity, uv_index, wind_speed, wind_sin, wind_cos) and `target_rain` (rain if precipitation >= 0.1 mm). The newest 24 rows have no target yet; these are the **forecast rows**.
+```text
+       WEATHER & AIR QUALITY DATA SOURCES
+    OpenWeather | AQICN | Open-Meteo
+                    |
+                    v
+          DATA COLLECTION PIPELINE
+                    |
+                    v
+       DATA FUSION & TIME ALIGNMENT
+                    |
+                    v
+       IMPUTATION & FEATURE ENGINEERING
+                    |
+                    v
+          HOPSWORKS FEATURE STORE
+                    |
+                    v
+             LANGGRAPH WORKFLOW
+                    |
+       +------------+------------+
+       |            |            |
+       v            v            v
+    FORECAST      ALERT       WEATHER
+     AGENT        AGENT       REPORT AGENT
+       |            |            |
+       +------------+------------+
+                    |
+                    v
+               DRIFT AGENT
+                    |
+           +--------+--------+
+           |                 |
+           v                 v
+       LOGGING          DRIFT DETECTED
+                             |
+                             v
+                      MODEL RETRAINING
+                             |
+                             v
+                      MODEL REGISTRY
+                             |
+                             v
+                    STREAMLIT DASHBOARD
+```
 
-## Models
+### Automated Pipeline
 
-Per metric three families are trained and compared with a **time-based split** (older rows train, the last 42 days validate, no shuffling):
+1. Collect weather and air-quality observations from multiple APIs.
+2. Align observations into an hourly dataset.
+3. Handle missing values and perform data fusion.
+4. Generate time-based and statistical features.
+5. Store processed data in Hopsworks Feature Store.
+6. Generate 24-hour forecasts using registered champion models.
+7. Evaluate forecast conditions and generate alerts.
+8. Generate AI-powered weather reports.
+9. Monitor data and model drift.
+10. Log agent activities, forecasts, failures, and reports.
 
-* **Ridge / Random Forest** (classical; they predict the change from now to +24 h)
-* **SARIMAX** (statistical; rolling 24 h-ahead validation on a 720 h window)
-* **LSTM** (PyTorch; sequence of the last 24 hours, 64 hidden units)
-* **Naive baseline:** the value 24 h before the target time, i.e. the current value (persistence).
+---
 
-Metrics: RMSE, MAE, R². Rain probability uses a classifier (Brier score, AUC).
+## 📁 Repository Structure
 
-### Validation RMSE (Dec 2026 run, 1009 validation hours)
+```text
+KARACHI-FORECAST/
+│
+├── .github/
+│   └── workflows/
+│       ├── hourly.yml
+│       ├── daily_train.yml
+│       ├── train_on_drift.yml
+│       └── backfill.yml
+│
+├── .streamlit/
+│
+├── app/
+│   ├── dashboard.py
+│   ├── streamlit_app.py
+│   ├── ui.py
+│   └── requirements.txt
+│
+├── src/
+│   ├── agents/
+│   │   ├── forecast.py
+│   │   ├── alert.py
+│   │   ├── report.py
+│   │   ├── drift.py
+│   │   ├── graph.py
+│   │   ├── common.py
+│   │   ├── llm.py
+│   │   └── logs.py
+│   │
+│   ├── models/
+│   │   ├── classical.py
+│   │   ├── sarimax.py
+│   │   └── lstm.py
+│   │
+│   ├── config.py
+│   ├── sources.py
+│   ├── fuse.py
+│   ├── impute.py
+│   ├── features.py
+│   ├── feature_pipeline.py
+│   ├── history.py
+│   ├── store.py
+│   ├── train.py
+│   ├── evaluate.py
+│   ├── registry.py
+│   ├── explain.py
+│   ├── backfill.py
+│   ├── run_hourly.py
+│   └── ...
+│
+├── requirements.txt
+├── requirements-train.txt
+├── requirements-dev.txt
+└── README.md
+```
+
+---
+
+## 🌐 Data Sources
+
+The platform integrates three external data providers.
+
+| Source | Data |
+|---|---|
+| OpenWeather | Weather conditions and air pollution |
+| AQICN | Air Quality Index and station information |
+| Open-Meteo | Weather, UV, air quality, and historical data |
+
+### Data Fusion
+
+Data from different sources is converted to UTC and aligned into hourly records.
+
+- Temperature, humidity, wind speed, pressure, and precipitation use the mean of available sources.
+- Wind direction uses circular mean to avoid incorrect averaging around 0°/360°.
+- UV index uses Open-Meteo.
+- AQI is selected using source priority rather than averaging incompatible AQI measurements.
+- Pollutant measurements are retained from supported sources.
+
+### Missing Data Handling
+
+The imputation pipeline:
+
+1. Creates a strict hourly time index.
+2. Converts wind direction into sine and cosine components.
+3. Uses linear interpolation for short gaps up to 6 hours.
+4. Fills short precipitation gaps up to 3 hours with zero.
+5. Uses previous-day observations for longer gaps.
+6. Preserves unresolved missing values for training-time filtering.
+7. Clips values to physically valid ranges.
+
+The `n_imputed` feature tracks the number of missing base columns before imputation.
+
+---
+
+## ⚙️ Feature Engineering
+
+The feature pipeline generates multiple categories of predictive features.
+
+**Base features**
+- AQI
+- Temperature
+- Precipitation
+- Humidity
+- UV Index
+- Wind speed and direction
+- Pressure
+- PM2.5 and PM10
+- O3 and NO2
+
+**Time-based features**
+- Hour, day, month, and day of week
+- Cyclical hour and month encoding using sine and cosine
+
+**Statistical features**
+- 1-hour and 3-hour changes
+- Rolling mean and standard deviation over 3, 6, and 24 hours
+- 24-hour lag features
+- 24-hour precipitation sum
+
+**Forecast targets**
+
+Target values are shifted 24 hours into the future. The latest 24 hourly records are used to generate future forecasts.
+
+---
+
+## 🤖 Machine Learning Models
+
+The platform compares multiple forecasting approaches for each metric.
+
+| Model | Description |
+|---|---|
+| Ridge Regression | Regularized linear regression |
+| Random Forest | Ensemble-based machine learning |
+| SARIMAX | Statistical time-series forecasting |
+| LSTM | Deep learning sequence model |
+| Naive Baseline | Persistence-based forecasting |
+
+### Model Evaluation
+
+Models are evaluated using a chronological time-based split. The last 42 days are reserved for validation, avoiding random shuffling and future-data leakage.
+
+**Evaluation metrics:**
+- RMSE
+- MAE
+- R²
+- Brier Score
+- AUC
+
+### Validation Results
+
+*Recorded December 2026 experiment — 1,009 validation hours.*
 
 | Metric | Naive | Random Forest | Ridge | SARIMAX | Champion |
-|---|---|---|---|---|---|
+|---|---:|---:|---:|---:|---|
 | AQI | 21.9 | 17.8 | **16.6** | 20.1 | Ridge |
-| Temperature | 1.38 | 1.36 | 1.34 | 1.33 | Ridge (kept; gain below the 1% rule for replacement) |
+| Temperature | 1.38 | 1.36 | 1.34 | 1.33 | Ridge* |
 | Humidity | 17.0 | 15.2 | **14.6** | 17.1 | Ridge |
-| Precipitation (mm) | 0.070 | 0.062 | 0.053 | **0.013** | SARIMAX |
-| UV index | 0.125 | 0.129 | 0.170 | 0.131 | **Naive** |
-| Wind speed | 3.10 | 2.77 | 2.64 | **2.57** | SARIMAX |
+| Precipitation | 0.070 | 0.062 | 0.053 | **0.013** | SARIMAX |
+| UV Index | **0.125** | 0.129 | 0.170 | 0.131 | Naive |
+| Wind Speed | 3.10 | 2.77 | 2.64 | **2.57** | SARIMAX |
 
-* Rain probability classifier: Brier 0.0159 vs naive 0.0278, AUC 0.84.
-* **LSTM underperformed** the naive baseline on all metrics with about one year of hourly data, so it is never promoted. It stays in the comparison.
-* **UV index:** no model beats naive (UV is almost a pure daily cycle), so the Forecast agent uses the naive value and logs `naive_fallback`.
-* The precipitation SARIMAX score was computed on a subset of validation points, so its very small RMSE should be read with care.
+*Temperature: Ridge was retained because the SARIMAX improvement did not meet the 1% replacement rule.*
 
-### Model Registry and champion rule
-Every trained model is registered in the Hopsworks Model Registry (`kf_<name>_<version>`). A challenger replaces the champion only if its validation error is better by at least **1%** (`MIN_IMPROVEMENT = 0.01`). The champion is re-scored only on data after its own training end, so the comparison stays fair. A champion that does not beat naive gets `beats_naive = False`, and naive is used for that metric.
+**Additional observations:**
+- Rain probability classifier: Brier score 0.0159 vs naive 0.0278; AUC 0.84.
+- LSTM underperformed the naive baseline with approximately one year of hourly data.
+- UV forecasting uses the naive fallback because other models did not outperform the baseline.
+- Precipitation SARIMAX validation used a subset of points, so its low RMSE requires cautious interpretation.
 
-## Agents (one LangGraph graph)
+### Champion Model Selection
 
-`Forecast -> Alert -> Weather Report -> Drift`, four nodes of one graph sharing one state.
+The Hopsworks Model Registry stores trained models using versioned names.
 
-| Agent | What it does |
-|---|---|
-| Forecast | Loads the champions, predicts the next 24 h for every metric, writes the **Forecast Ledger**. Falls back to naive for a metric if a model fails or returns NaN. |
-| Alert | Applies fixed threshold rules to the 24 h forecast (table below). Only **new or escalated** alerts are worded by the Groq LLM for three audiences (public, sensitive groups, outdoor workers); if the LLM fails or answers invalid JSON, a template text is used. Cleared alerts are logged too. |
-| Weather Report | Writes a daily news-style report (and an extra one when a new alert appears) with Groq; template fallback. |
-| Drift | Data drift: PSI (10 quantile bins) of the last 7 days vs the 30 days before, threshold 0.25 on at least 3 features. Model drift: rolling 72 h MAE / validation MAE above 1.5 on at least 2 metrics. 24 h cooldown, then it triggers `train_on_drift.yml`. |
+A challenger replaces the existing champion only when its validation error improves by at least 1%.
 
-### Alert rules
+```python
+MIN_IMPROVEMENT = 0.01
+```
 
-The LLM never decides whether an alert exists; it only words the advice. Per group, the highest matching tier wins.
+Models that do not outperform the naive baseline use the naive forecasting fallback.
 
-| Group | Metric | Watch | Warning | Danger | Emergency |
-|---|---|---|---|---|---|
-| Air quality | AQI >= | 101 | 151 | 201 | 301 |
-| Heat | temperature (C) >= | | 36 | 40 | |
-| Cold | temperature (C) <= | 10 | | | |
-| Rain | precipitation (mm/h) >= | | 2.5 | 10 | |
-| Rain chance | rain probability (%) >= | 60 | | | |
-| Humid | humidity (%) >= | 85 | | | |
-| Dry | humidity (%) <= | 20 | | | |
-| UV | UV index >= | 6 | 8 | 11 | |
-| Wind | wind speed (km/h) >= | | 40 | 60 | |
+---
 
-The alert window is the continuous run of hours around the peak that meet the threshold (not the whole 24 h).
+## 🧠 Multi-Agent AI System
 
-LLM: Groq `openai/gpt-oss-20b`. Logs (all stored in the Feature Store): Forecast Ledger, agent call log, failure log, drift log, alerts, reports, agent activity, explanations.
+The platform uses LangGraph to coordinate four specialized AI agents through a shared workflow state.
 
-## CI/CD (GitHub Actions)
+### 1. Forecast Agent
 
-| Workflow | When | What |
+- Loads registered champion models.
+- Generates forecasts for the next 24 hours.
+- Uses naive fallback when model predictions fail or return invalid values.
+- Stores predictions in the Forecast Ledger.
+
+### 2. Alert Agent
+
+- Evaluates forecast conditions using predefined threshold rules.
+- Identifies new, escalated, and cleared alerts.
+- Uses Groq to generate understandable alert messages.
+- Produces guidance for the general public, sensitive groups, and outdoor workers.
+- Uses template-based messages if the LLM fails.
+
+### 3. Weather Report Agent
+
+- Generates news-style weather reports.
+- Summarizes upcoming weather and air-quality conditions.
+- Generates additional reports when new alerts appear.
+- Uses template fallback when the LLM is unavailable.
+
+### 4. Drift Detection Agent
+
+Monitors both data drift and model performance drift.
+
+**Data drift**
+- PSI-based monitoring.
+- Compares the latest 7 days against the preceding 30 days.
+- Uses a threshold of 0.25 on at least three features.
+
+**Model drift**
+- Monitors rolling 72-hour MAE.
+- Compares performance against validation MAE.
+- Triggers retraining when the ratio exceeds 1.5 on at least two metrics.
+
+A 24-hour cooldown prevents repeated retraining triggers.
+
+### LLM Integration
+
+The agents use Groq with:
+
+`openai/gpt-oss-20b`
+
+The LLM is responsible for generating natural-language reports and alert messages. Alert detection itself remains rule-based.
+
+### Agent Logging
+
+The system maintains logs for:
+
+- Forecast Ledger
+- Agent execution activity
+- Agent call history
+- Failed agent calls
+- Drift events
+- Weather alerts
+- Generated reports
+- Model explanations
+
+---
+
+## 🚨 Alert Thresholds
+
+The alert system evaluates forecast values against predefined thresholds.
+
+| Category | Metric | Watch | Warning | Danger | Emergency |
+|---|---|---:|---:|---:|---:|
+| Air Quality | AQI | 101 | 151 | 201 | 301 |
+| Heat | Temperature °C | — | 36 | 40 | — |
+| Cold | Temperature °C | 10* | — | — | — |
+| Rain | Precipitation mm/h | — | 2.5 | 10 | — |
+| Rain Chance | Probability % | 60 | — | — | — |
+| Humidity | Humidity % | 85 | — | — | — |
+| Dry Conditions | Humidity % | 20* | — | — | — |
+| UV | UV Index | 6 | 8 | 11 | — |
+| Wind | Wind Speed km/h | — | 40 | 60 | — |
+
+*For cold and dry conditions, the threshold is a lower-bound trigger.*
+
+The system identifies continuous periods around the peak forecast hour that meet the alert threshold.
+
+---
+
+## 🔄 Automation & CI/CD
+
+GitHub Actions automates data processing, model training, and agent execution.
+
+| Workflow | Schedule / Trigger | Responsibility |
 |---|---|---|
-| `hourly.yml` | every hour (minute 07 UTC) + manual | feature pipeline, then the agent graph |
-| `daily_train.yml` | 02:30 Karachi time + manual | train all models, update the registry, run SHAP/LIME |
-| `train_on_drift.yml` | triggered by the Drift agent | same training, with the drift reason logged |
+| `hourly.yml` | Every hour + manual | Feature pipeline and AI agent execution |
+| `daily_train.yml` | Daily at 02:30 Karachi time + manual | Model training, evaluation, registry updates, SHAP/LIME |
+| `train_on_drift.yml` | Drift-triggered | Automatic model retraining |
+| `backfill.yml` | Manual | Historical data backfill |
 
-## Setup (local)
+---
+
+## 📊 Streamlit Dashboard
+
+The Streamlit dashboard provides an interactive interface for monitoring forecasts and system operations.
+
+**Dashboard modules include:**
+
+- 24-hour weather and air-quality forecasts
+- Weather news-style reports
+- Alerts and agent activity
+- Forecast details
+- Agent execution logs
+- Failed agent calls
+- Drift monitoring and metrics
+- Model registry information
+- Exploratory Data Analysis
+- SHAP and LIME explainability
+- Settings
+
+---
+
+## 🚀 Installation & Local Setup
+
+### Prerequisites
+
+- Python 3.10
+- Git
+- Hopsworks account (for cloud storage and model registry)
+- API credentials for supported data providers
+
+### 1. Clone Repository
+
+```bash
+git clone https://github.com/sameermustaqeem878-source/KARACHI-FORECAST.git
+cd KARACHI-FORECAST
+```
+
+### 2. Create Virtual Environment
+
+```bash
+python -m venv .venv
+```
+
+Activate on Windows:
 
 ```powershell
-git clone https://github.com/sameermustaqeem878-source/karachi-forecast
-cd karachi-forecast
-python -m venv .venv
 .venv\Scripts\activate
+```
+
+### 3. Install Dependencies
+
+```bash
 pip install -r requirements-dev.txt
 ```
 
-Create a `.env` file (never commit it; it is in `.gitignore`):
+### 4. Configure Environment Variables
 
-```
-OPENWEATHER_KEY=...
-AQICN_TOKEN=...
-GROQ_API_KEY=...
-HOPSWORKS_API_KEY=...
-HOPSWORKS_PROJECT=...
+Create a `.env` file in the project root.
+
+```env
+OPENWEATHER_KEY=your_openweather_key
+AQICN_TOKEN=your_aqicn_token
+GROQ_API_KEY=your_groq_api_key
+
+HOPSWORKS_API_KEY=your_hopsworks_api_key
+HOPSWORKS_PROJECT=your_hopsworks_project
+
 LAT=24.8607
 LON=67.0011
 ```
 
-Check the keys: `python -m src.check_keys`
+**Important:** Never upload `.env` to GitHub. Keep all API credentials private.
 
-Run against Hopsworks (the default backend is local CSV in `data_store/`):
+### 5. Verify API Keys
+
+```bash
+python -m src.check_keys
+```
+
+### 6. Configure Hopsworks Backend
 
 ```powershell
 $env:STORE_BACKEND="hopsworks"
-python -m src.backfill --days 365      # historical data, once
-python -m src.train --skip-lstm        # train (drop the flag to include LSTM)
-python -m src.explain                  # SHAP / LIME
-python -m src.run_hourly               # one hourly run
-streamlit run app/streamlit_app.py     # dashboard
 ```
 
-## Deployment steps
+### 7. Historical Data Backfill
 
-### 1. GitHub Actions
-1. Push the repo to GitHub (check `git status`: no `.env`, `data_store/`, root `models/`).
-2. Repo **Settings -> Secrets and variables -> Actions -> New repository secret**. Add: `HOPSWORKS_API_KEY`, `HOPSWORKS_PROJECT`, `OPENWEATHER_KEY`, `AQICN_TOKEN`, `GROQ_API_KEY`, `LAT`, `LON`.
-3. **Actions** tab: run `hourly-features-and-agents` once manually, then `daily-training` once.
-4. In Hopsworks **Jobs**, check that the materialization jobs are *Finished*.
+```bash
+python -m src.backfill --days 365
+```
 
-### 2. Streamlit Community Cloud
-1. Go to https://share.streamlit.io and choose **Create app**.
-2. Repository `karachi-forecast`, branch `main`, main file `app/streamlit_app.py`.
-3. **Advanced settings:** Python 3.10, and under **Secrets**:
-   ```toml
-   STORE_BACKEND = "hopsworks"
-   HOPSWORKS_API_KEY = "..."
-   HOPSWORKS_PROJECT = "..."
-   ```
-4. Deploy. The first load takes 1-2 minutes because the Hopsworks tables are read.
-5. The app installs `app/requirements.txt` (separate from the root one).
+### 8. Train Models
 
-## Dashboard pages
+```bash
+python -m src.train --skip-lstm
+```
 
-Dashboard (24 h forecasts + news report), Alerts / Agent Activity, Reports, Forecast details, Agent logs, Drift events and metrics, Failed agent calls, Models, EDA, Explainability (SHAP / LIME), Settings.
+Remove `--skip-lstm` if you want to include LSTM training.
 
-## Known limitations and lessons learned
+### 9. Generate Model Explanations
 
-* **AQICN Karachi station is offline** (since March 2025). AQI comes from Open-Meteo / OpenWeather, i.e. modelled air-quality data, not a ground sensor.
-* **LSTM does not beat naive** with about one year of hourly data; the classical models and SARIMAX are the champions.
-* **GitHub cron is not exact.** Scheduled runs on the free tier can start late or be skipped under load. Manual runs work any time; an external trigger (for example cron-job.org calling the workflow dispatch API) would make it exact.
-* **Hopsworks free tier (6 CPU cores):**
-  * every insert starts a Spark job, so inserts are batched (all logs go into one feature group, `kf_logs`, one insert per run) and each insert waits for its job;
-  * the automatic `compute_stats` jobs are switched off because they overlapped with the next insert and used up the quota;
-  * an occasional materialization job still fails (transient pod / quota error). No data is lost: it stays queued and the next successful job writes it. The code prints a warning and continues.
-* **Hudi upsert bug:** with a timestamp as first primary key, updating an existing hour crashed with `ClassCastException`. Fixed with a numeric `ts` column (epoch seconds) as precombine key (new feature-group versions `forecasts_3`, `weather_features_2`, `raw_observations_3`).
-* **Drift:** with real data PSI sometimes flags about five features (seasonal change between November and December). The 24 h cooldown prevents repeated training.
-* The humidity and wind tiles on the dashboard show 24 h average / maximum, not the current reading.
-* The Hopsworks client 5.3.1 vs backend 5.2.5 warning is harmless.
+```bash
+python -m src.explain
+```
 
-## Security
+### 10. Run Hourly Pipeline
 
-Keys live only in `.env` (local, ignored by git), GitHub Actions secrets and Streamlit secrets. 
+```bash
+python -m src.run_hourly
+```
+
+### 11. Launch Dashboard
+
+```bash
+streamlit run app/streamlit_app.py
+```
+
+---
+
+## ☁️ Deployment
+
+### GitHub Actions Deployment
+
+1. Push the project to GitHub.
+2. Open **Repository Settings → Secrets and variables → Actions**.
+3. Add the following repository secrets:
+
+```text
+HOPSWORKS_API_KEY
+HOPSWORKS_PROJECT
+OPENWEATHER_KEY
+AQICN_TOKEN
+GROQ_API_KEY
+LAT
+LON
+```
+
+4. Open the Actions tab.
+5. Run the hourly workflow manually.
+6. Run the daily training workflow.
+7. Verify the execution logs and Hopsworks jobs.
+
+### Streamlit Community Cloud
+
+1. Visit https://share.streamlit.io
+2. Select **Create App**.
+3. Choose the repository:
+
+```text
+sameermustaqeem878-source/KARACHI-FORECAST
+```
+
+4. Select branch `main`.
+5. Set the main file:
+
+```text
+app/streamlit_app.py
+```
+
+6. Configure Python 3.10.
+7. Add the following Streamlit secrets:
+
+```toml
+STORE_BACKEND = "hopsworks"
+HOPSWORKS_API_KEY = "your_hopsworks_api_key"
+HOPSWORKS_PROJECT = "your_hopsworks_project"
+```
+
+8. Deploy the application.
+
+The application uses `app/requirements.txt` for its dashboard dependencies.
+
+---
+
+## ⚠️ Known Limitations & Engineering Decisions
+
+- **AQICN availability:** AQICN station readings may be unavailable or stale. AQI source selection therefore uses the configured fallback logic.
+- **LSTM performance:** With approximately one year of hourly observations, LSTM did not outperform the naive baseline.
+- **GitHub Actions scheduling:** Scheduled workflows may start late or be skipped under platform load.
+- **Hopsworks free-tier limitations:** Spark job quotas and transient materialization errors can affect inserts and background jobs.
+- **Batched logging:** Agent logs are batched to reduce the number of Hopsworks insert operations.
+- **Hudi upsert handling:** Numeric epoch timestamps are used as precombine keys to avoid timestamp-related upsert errors.
+- **Seasonal drift:** PSI may flag seasonal changes, particularly between different months.
+- **Dashboard aggregation:** Humidity and wind tiles display 24-hour average/maximum values rather than necessarily showing current readings.
+- **Client compatibility:** A Hopsworks client/backend version warning may appear and should be checked against the deployed environment.
+
+---
+
+## 🔐 Security
+
+API keys and credentials must remain outside version control.
+
+- Store local credentials in `.env`.
+- Keep `.env` in `.gitignore`.
+- Use GitHub Actions Secrets for automated workflows.
+- Use Streamlit Secrets for cloud deployment.
+- Never hard-code API keys in source code.
+- If a credential is accidentally pushed, revoke and regenerate it immediately.
+
+Before pushing changes, verify:
+
+```bash
+git status
+```
+
+---
+
+## 📌 Project Highlights
+
+- Multi-source weather and air-quality data integration.
+- Automated hourly data collection and feature engineering.
+- Multiple ML and time-series forecasting models.
+- 24-hour multi-metric forecasting.
+- Hopsworks-powered Feature Store and Model Registry.
+- Champion/challenger model selection.
+- LangGraph-based multi-agent AI workflow.
+- Intelligent weather alerts and AI-generated reports.
+- Automated data and model drift monitoring.
+- Explainable AI using SHAP and LIME.
+- GitHub Actions-based automation.
+- Interactive Streamlit dashboard.
+
+---
+
+## 👨‍💻 Author
+
+**Muhammad Sameer Mustaqeem**
+
+Machine Learning | Artificial Intelligence | Software Engineering
+
+GitHub: [sameermustaqeem878-source](https://github.com/sameermustaqeem878-source)
+
+---
+
+*Built to transform weather and air-quality data into actionable intelligence for Karachi.*

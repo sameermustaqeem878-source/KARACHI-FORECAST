@@ -29,6 +29,16 @@ try:
 except Exception:
     pass
 
+# Local runs: read keys from .env and use Hopsworks automatically when a key is there
+# (otherwise the dashboard reads the old local CSV copy in data_store/). STORE_BACKEND=local still forces local.
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+except Exception:
+    pass
+if os.getenv("HOPSWORKS_API_KEY"):
+    os.environ.setdefault("STORE_BACKEND", "hopsworks")
+
 import plotly.express as px
 import plotly.graph_objects as go
 
@@ -72,6 +82,9 @@ st.set_page_config(page_title="Karachi forecast", page_icon="🌤️", layout="w
 def _load_table(name):
     df = store.read_table(name)
     if df is None:
+        raise LookupError(name)
+    df = df[df.index.notna()]      # a row without a time cannot be placed on any chart
+    if df.empty:
         raise LookupError(name)
     return df
 
@@ -147,10 +160,11 @@ def _is_data_stale(max_age_hours=AUTO_REFRESH_STALE_HOURS):
 
 def sync_on_reload(force=False):
     already_checked = st.session_state.get("auto_synced_on_load", False)
-    if not force and already_checked and not _is_data_stale():
+    if not force and already_checked:      # only once per visit: moving between pages must not start it again
         return
-
     st.session_state["auto_synced_on_load"] = True
+    if not force and not _is_data_stale():
+        return
     try:
         if force:   # the Refresh button keeps the small spinner
             with st.spinner("Fetching latest weather, AQI, and forecast data..."):
@@ -289,6 +303,11 @@ def safe(fn):
         fn()
     except Exception as e:  # one broken tab must not take the whole dashboard down
         st.error(f"This tab failed: {type(e).__name__}: {e}")
+        import traceback
+        tb = traceback.format_exc()
+        print(tb)
+        with st.expander("Technical details"):
+            st.code(tb)
 
 
 def empty(msg):
@@ -1055,6 +1074,174 @@ def tab_vs_actual():
                "Naive = simply repeating the value from 24 hours before.")
 
 
+# ------------------------------------------------------------------ city map (AQI / temperature over Karachi)
+MAP_AREAS = {   # name: (lat, lon). The city centre (Saddar) is the pipeline's own marker.
+    "Clifton": (24.8138, 67.0300), "DHA": (24.8000, 67.0600),
+    "Korangi": (24.8300, 67.1300), "Malir": (24.8900, 67.2000), "Gadap": (25.1000, 67.2000),
+    "Gulshan": (24.9200, 67.0900), "North Nazimabad": (24.9400, 67.0400), "Orangi": (24.9500, 66.9900),
+    "Keamari": (24.8300, 66.9800), "Port Qasim": (24.7800, 67.3400),
+}
+CITY = (24.8607, 67.0011)
+AQI_BANDS = [(50, "Good", "#2ecc71"), (100, "Moderate", "#f1d12e"), (150, "Unhealthy for sensitive groups", "#ff8a1f"),
+             (200, "Unhealthy", "#ef3b2c"), (300, "Very unhealthy", "#8e3a9d"), (10_000, "Hazardous", "#6a1b9a")]
+AQI_STOPS = [(0, "#2ecc71"), (50, "#2ecc71"), (100, "#f1d12e"), (150, "#ff8a1f"), (200, "#ef3b2c"), (300, "#8e3a9d"), (400, "#6a1b9a")]
+TEMP_STOPS = [(10, "#3b82f6"), (20, "#22c5c2"), (28, "#facc15"), (35, "#f97316"), (45, "#dc2626")]
+MAP_BOX = (66.88, 67.50, 24.68, 25.22)     # west, east, south, north of the heat overlay
+
+
+def _aqi_band(v):
+    for top, name, colour in AQI_BANDS:
+        if v <= top:
+            return name, colour
+    return AQI_BANDS[-1][1], AQI_BANDS[-1][2]
+
+
+def _rgb(hex_colour):
+    h = hex_colour.lstrip("#")
+    return [int(h[i:i + 2], 16) for i in (0, 2, 4)]
+
+
+def _ramp(stops, v):
+    """Smooth colour for a value (numpy array in, array of R,G,B out)."""
+    xs = [s[0] for s in stops]
+    cols = np.array([_rgb(s[1]) for s in stops], dtype=float)
+    v = np.clip(v, xs[0], xs[-1])
+    return np.stack([np.interp(v, xs, cols[:, i]) for i in range(3)], axis=-1)
+
+
+def _temp_colour(t):
+    r, g, b = (int(round(c)) for c in _ramp(TEMP_STOPS, np.array(float(t))))
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def _png_uri(rgba):
+    import base64
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.fromarray(rgba.astype("uint8"), "RGBA").save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def _heat_image(lat, lon, vals, stops):
+    """Smooth heat-map picture: every pixel gets the distance-weighted value of the points, glowing out from them."""
+    w, e, s, n = MAP_BOX
+    size = 340
+    glat, glon = np.meshgrid(np.linspace(n, s, size), np.linspace(w, e, size), indexing="ij")
+    k = np.cos(np.deg2rad(24.9))
+    d2 = ((glon[..., None] - np.asarray(lon)) * k) ** 2 + (glat[..., None] - np.asarray(lat)) ** 2 + 1e-7
+    wgt = 1.0 / d2 ** 1.3
+    v = (wgt * np.asarray(vals, dtype=float)).sum(-1) / wgt.sum(-1)
+    alpha = 0.62 * np.exp(-(np.sqrt(d2.min(-1)) / 0.10) ** 2)            # fades out away from the points
+    rgba = np.dstack([_ramp(stops, v), alpha * 255])
+    return _png_uri(rgba)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _map_points():
+    """Current AQI and temperature at each area (Open-Meteo, no key needed). Cached for 30 minutes."""
+    import requests
+    names = list(MAP_AREAS)
+    lat = ",".join(str(MAP_AREAS[n][0]) for n in names)
+    lon = ",".join(str(MAP_AREAS[n][1]) for n in names)
+    aq = requests.get("https://air-quality-api.open-meteo.com/v1/air-quality", timeout=20,
+                      params=dict(latitude=lat, longitude=lon, current="us_aqi", timezone="UTC")).json()
+    wx = requests.get("https://api.open-meteo.com/v1/forecast", timeout=20,
+                      params=dict(latitude=lat, longitude=lon, current="temperature_2m,relative_humidity_2m", timezone="UTC")).json()
+    aq, wx = (aq if isinstance(aq, list) else [aq]), (wx if isinstance(wx, list) else [wx])
+    rows = []
+    for n, a, w in zip(names, aq, wx):
+        rows.append(dict(area=n, lat=MAP_AREAS[n][0], lon=MAP_AREAS[n][1],
+                         aqi=(a.get("current") or {}).get("us_aqi"), temp=(w.get("current") or {}).get("temperature_2m"),
+                         humidity=(w.get("current") or {}).get("relative_humidity_2m")))
+    return pd.DataFrame(rows)
+
+
+def city_map(feats, fc):
+    dashboard.section("Karachi weather and air quality map")
+    mode = st.radio("Map layer", ["AQI", "Temperature"], horizontal=True, label_visibility="collapsed", key="map_mode")
+    try:
+        pts = _map_points().copy()
+    except Exception as e:
+        return empty(f"The map could not load live area data right now ({type(e).__name__}). Try again in a few minutes.")
+    # the city marker uses the pipeline's own latest measured values, the areas use the live grid values
+    city_aqi = city_temp = None
+    if feats is not None and not feats.empty:
+        last = feats.sort_index().iloc[-1]
+        city_aqi, city_temp = safe_float(last.get("aqi"), None), safe_float(last.get("temperature"), None)
+    if city_aqi is None and fc is not None and not fc.empty:
+        city_aqi, city_temp = safe_float(fc["aqi"].iloc[0], None), safe_float(fc["temperature"].iloc[0], None)
+
+    col = "aqi" if mode == "AQI" else "temp"
+    pts = pts.dropna(subset=[col])
+    if pts.empty:
+        return empty("No live values for the map right now.")
+    unit = "AQI " if col == "aqi" else ""
+    suffix = "" if col == "aqi" else "°C"
+    stops = AQI_STOPS if col == "aqi" else TEMP_STOPS
+    colour_of = (lambda v: _aqi_band(v)[1]) if col == "aqi" else _temp_colour
+    pts["colour"] = pts[col].map(colour_of)
+    pts["label"] = pts["area"] + "<br>" + unit + pts[col].round(0).astype(int).astype(str) + suffix
+    cv = city_aqi if col == "aqi" else city_temp
+    short = {"Unhealthy for sensitive groups": "Sensitive groups"}
+
+    new_api = hasattr(go, "Scattermap")
+    Scatter = go.Scattermap if new_api else go.Scattermapbox
+    w, e, s, n = MAP_BOX
+    layers = []
+    heat_ok = True
+    try:
+        lat_all, lon_all, val_all = list(pts["lat"]), list(pts["lon"]), list(pts[col])
+        if cv is not None:
+            lat_all, lon_all, val_all = lat_all + [CITY[0]], lon_all + [CITY[1]], val_all + [cv]
+        layers.append(dict(below="traces", sourcetype="image", source=_heat_image(lat_all, lon_all, val_all, stops),
+                           coordinates=[[w, n], [e, n], [e, s], [w, s]], opacity=0.9))
+    except Exception:       # no Pillow / numpy problem: fall back to simple glowing circles
+        heat_ok = False
+
+    fig = go.Figure()
+    if not heat_ok:
+        for size, alpha in ((110, .14), (70, .20), (38, .30)):
+            fig.add_trace(Scatter(lat=pts["lat"], lon=pts["lon"], mode="markers", hoverinfo="skip", showlegend=False,
+                                  marker=dict(size=size, color=[_rgba(c, alpha) for c in pts["colour"]])))
+    # labels alternate above / below their dot (two traces: the map allows one text position per trace)
+    pts = pts.reset_index(drop=True)
+    for position, part in (("top center", pts[pts.index % 2 == 0]), ("bottom center", pts[pts.index % 2 == 1])):
+        if part.empty:
+            continue
+        fig.add_trace(Scatter(lat=part["lat"], lon=part["lon"], mode="markers+text", showlegend=False, text=part["label"],
+                              textposition=position, textfont=dict(color="#ffffff", size=12),
+                              marker=dict(size=10, color=list(part["colour"])), hovertemplate="%{text}<extra></extra>"))
+    if cv is not None:
+        band = short.get(_aqi_band(cv)[0], _aqi_band(cv)[0]) if col == "aqi" else ""
+        txt = f"Karachi<br>{unit}{cv:.0f}{suffix}" + (f"<br>({band})" if band else "")
+        fig.add_trace(Scatter(lat=[CITY[0]], lon=[CITY[1]], mode="markers", hoverinfo="skip", showlegend=False,
+                              marker=dict(size=24, color="#ffffff")))
+        fig.add_trace(Scatter(lat=[CITY[0]], lon=[CITY[1]], mode="markers+text", showlegend=False, text=[txt],
+                              textposition="top center", textfont=dict(color="#ffffff", size=14),
+                              hoverinfo="skip", marker=dict(size=16, color=colour_of(cv))))
+    view = dict(center=dict(lat=24.89, lon=67.12), zoom=10.2, style="carto-darkmatter", layers=layers)
+    fig.update_layout(**({"map": view} if new_api else {"mapbox": view}), height=600, margin=dict(l=0, r=0, t=0, b=0),
+                      showlegend=False, paper_bgcolor="rgba(0,0,0,0)")
+    cfg = {"displayModeBar": False}
+    try:
+        st.plotly_chart(fig, width="stretch", config=cfg)
+    except Exception:
+        st.plotly_chart(fig, use_container_width=True, config=cfg)
+
+    if col == "aqi":
+        st.markdown('<div style="height:12px;border-radius:7px;max-width:520px;background:linear-gradient(90deg,#2ecc71,#f1d12e,#ff8a1f,#ef3b2c,#8e3a9d,#6a1b9a)"></div>'
+                    '<div style="display:flex;justify-content:space-between;max-width:520px;font-size:12px;color:#b6c2e0;margin-top:4px">'
+                    '<span>Good</span><span>Moderate</span><span>Unhealthy</span><span>Very unhealthy</span><span>Hazardous</span></div>',
+                    unsafe_allow_html=True)
+    else:
+        st.markdown('<div style="height:12px;border-radius:7px;max-width:520px;background:linear-gradient(90deg,#3b82f6,#22c5c2,#facc15,#f97316,#dc2626)"></div>'
+                    '<div style="display:flex;justify-content:space-between;max-width:520px;font-size:12px;color:#b6c2e0;margin-top:4px">'
+                    '<span>10°C</span><span>20°C</span><span>28°C</span><span>35°C</span><span>45°C</span></div>', unsafe_allow_html=True)
+    st.caption("Area values are live model data from Open-Meteo (about 10 km grid, so close neighbours can look alike). "
+               "The Karachi marker is the pipeline's latest measured value.")
+
+
 # ------------------------------------------------------------------ page
 sync_on_reload(force=False)
 
@@ -1063,6 +1250,7 @@ ui.setup()
 
 def page_home():
     dashboard.home(get_table("forecasts"), get_table("weather_features"), get_state(), get_rows("weather_reports"))
+    safe(lambda: city_map(get_table("weather_features"), get_table("forecasts")))
 
 
 def page_alerts():
