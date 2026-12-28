@@ -575,25 +575,6 @@ The application uses `app/requirements.txt` for its dashboard dependencies.
 
 ---
 
-## 🔐 Security
-
-API keys and credentials must remain outside version control.
-
-- Store local credentials in `.env`.
-- Keep `.env` in `.gitignore`.
-- Use GitHub Actions Secrets for automated workflows.
-- Use Streamlit Secrets for cloud deployment.
-- Never hard-code API keys in source code.
-- If a credential is accidentally pushed, revoke and regenerate it immediately.
-
-Before pushing changes, verify:
-
-```bash
-git status
-```
-
----
-
 ## 📌 Project Highlights
 
 - Multi-source weather and air-quality data integration.
