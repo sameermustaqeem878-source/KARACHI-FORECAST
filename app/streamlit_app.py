@@ -10,6 +10,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -44,13 +45,12 @@ import plotly.graph_objects as go
 
 import dashboard
 import ui
-from src import registry, run_hourly, store
+from src import registry, store
 from src.agents import drift as drift_cfg
 from src.agents.common import compass, load_state, to_local
 
 PKT = "Asia/Karachi"
 TTL = 600
-AUTO_REFRESH_STALE_HOURS = 1.0
 GAP_HOURS = 6  # holes up to this many hours are joined by a line; longer holes stay visible as breaks
 LEVEL_RANK = {"watch": 1, "warning": 2, "danger": 3, "emergency": 4}
 COLORS = {
@@ -78,110 +78,72 @@ st.set_page_config(page_title="Karachi forecast", page_icon="🌤️", layout="w
 
 
 # ------------------------------------------------------------------ data access (cached)
-@st.cache_data(ttl=TTL, show_spinner="Loading data from Hopsworks...")
-def _load_table(name):
+# One cache for all visitors. Only the very first read waits; after TTL the old value is shown
+# at once and a background thread fetches the new one.
+@st.cache_resource
+def _cache():
+    return {"data": {}, "busy": set(), "lock": threading.Lock()}
+
+
+def _fetch(c, key, loader):
+    with c["lock"]:                       # one Hopsworks read at a time
+        old = c["data"].get(key)
+        if old and time.time() - old[0] < TTL:
+            return old[1]                 # another visitor has just loaded it
+        value = loader()
+        if value is not None and len(value):
+            c["data"][key] = (time.time(), value)
+        elif old:
+            value = old[1]                # a failed read keeps the last good data
+            c["data"][key] = (time.time(), value)
+        return value
+
+
+def _refresh(c, key, loader):
+    try:
+        _fetch(c, key, loader)
+    except Exception as e:
+        print(f"NOTE: background refresh of {key} failed: {e}")
+    finally:
+        c["busy"].discard(key)
+
+
+def _cached(key, loader):
+    c = _cache()
+    hit = c["data"].get(key)
+    if hit is None:
+        with st.spinner("Loading data from Hopsworks..."):
+            value = _fetch(c, key, loader)
+    else:
+        value = hit[1]
+        if time.time() - hit[0] >= TTL and key not in c["busy"]:
+            c["busy"].add(key)
+            threading.Thread(target=_refresh, args=(c, key, loader), daemon=True).start()
+    return value.copy() if hasattr(value, "copy") else value
+
+
+def _read_time_table(name):
     df = store.read_table(name)
     if df is None:
-        raise LookupError(name)
+        return None
     df = df[df.index.notna()]      # a row without a time cannot be placed on any chart
-    if df.empty:
-        raise LookupError(name)
-    return df
-
-
-@st.cache_data(ttl=TTL, show_spinner="Loading data from Hopsworks...")
-def _load_rows(name):
-    df = store.read_rows(name)
-    if df is None:
-        raise LookupError(name)
-    return df
-
-
-@st.cache_data(ttl=TTL, show_spinner="Loading data from Hopsworks...")
-def _load_state():
-    s = load_state()
-    if not s:
-        raise LookupError("state")
-    return s
-
-
-@st.cache_data(ttl=TTL, show_spinner="Loading data from Hopsworks...")
-def _load_champions():
-    c = registry.load_champions()
-    if not c:
-        raise LookupError("champions")
-    return c
+    return None if df.empty else df
 
 
 def get_table(name):
-    try:
-        return _load_table(name)
-    except LookupError:
-        return None
+    return _cached(("table", name), lambda: _read_time_table(name))
 
 
 def get_rows(name):
-    try:
-        return _load_rows(name)
-    except LookupError:
-        return None
+    return _cached(("rows", name), lambda: store.read_rows(name))
 
 
 def get_state():
-    try:
-        return _load_state()
-    except LookupError:
-        return {}
+    return _cached("state", load_state) or {}
 
 
 def get_champions():
-    try:
-        return _load_champions()
-    except LookupError:
-        return {}
-
-
-def _is_data_stale(max_age_hours=AUTO_REFRESH_STALE_HOURS):
-    fc = get_table("forecasts")
-    if fc is None or fc.empty:
-        return True
-    if "data_until" not in fc.columns:
-        return True
-    try:
-        data_until = pd.Timestamp(fc.sort_index()["data_until"].iloc[-1])
-        if data_until.tzinfo is not None:
-            data_until = data_until.tz_convert("UTC").tz_localize(None)
-        now_utc = pd.Timestamp.now("UTC").tz_localize(None)
-        age_hours = (now_utc - data_until) / pd.Timedelta(hours=1)
-        return age_hours >= max_age_hours
-    except Exception:
-        return True
-
-
-def sync_on_reload(force=False):
-    already_checked = st.session_state.get("auto_synced_on_load", False)
-    if not force and already_checked:      # only once per visit: moving between pages must not start it again
-        return
-    st.session_state["auto_synced_on_load"] = True
-    if not force and not _is_data_stale():
-        return
-    try:
-        if force:   # the Refresh button keeps the small spinner
-            with st.spinner("Fetching latest weather, AQI, and forecast data..."):
-                run_hourly.main()
-        else:       # first load: the start-up screen covers the fetch, and stays at least 2.5 s
-            splash, started = st.empty(), time.time()
-            splash.markdown(ui.splash_html(animate=False), unsafe_allow_html=True)
-            try:
-                run_hourly.main()
-            finally:
-                time.sleep(max(0.0, 2.5 - (time.time() - started)))
-                splash.empty()
-        st.cache_data.clear()
-        st.session_state["last_sync_status"] = "Updated with latest pipeline run"
-    except Exception as e:
-        st.cache_data.clear()
-        st.session_state["last_sync_status"] = f"Auto-refresh skipped: {type(e).__name__}: {e}"
+    return _cached("champions", registry.load_champions) or {}
 
 
 # ------------------------------------------------------------------ helpers
@@ -1243,7 +1205,6 @@ def city_map(feats, fc):
 
 
 # ------------------------------------------------------------------ page
-sync_on_reload(force=False)
 
 ui.setup()
 
@@ -1264,9 +1225,8 @@ def page_reports():
 def page_settings():
     if st.button("Refresh data"):
         st.cache_data.clear()
-        sync_on_reload(force=True)
+        _cache()["data"].clear()
         st.rerun()
-    st.caption(st.session_state.get("last_sync_status", ""))
     st.caption(f"Data source: {store.BACKEND}. Data is cached for {TTL // 60} minutes. Times are Karachi time.")
 
     dashboard.section("Appearance")

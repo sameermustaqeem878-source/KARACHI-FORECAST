@@ -1,8 +1,6 @@
 name: hourly-features-and-agents
 
-on:
-  schedule:
-    - cron: "7 * * * *"        # every hour at minute 07 (UTC)
+on:       
   workflow_dispatch:
 
 permissions:
